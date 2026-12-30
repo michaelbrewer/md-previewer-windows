@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/markdown_core",
+    "crates/preview_handler",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Michael Brewer"]
+repository = "https://github.com/michaelbrewer/md-previewer-windows"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

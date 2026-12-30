@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit and integration tests
+        run: cargo test --workspace
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Fetch pinned JS assets
+        shell: pwsh
+        run: ./scripts/fetch-assets.ps1
+
+      - name: Build release DLL
+        run: cargo build --release --workspace
+
+      - name: Verify COM DLL exports
+        shell: pwsh
+        run: |
+          $dll = "target\release\md_previewer_handler.dll"
+          if (-not (Test-Path $dll)) { throw "Missing $dll" }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe |
+            Where-Object { $_.FullName -match 'Hostx64\\x64' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          $exports = & $dumpbin /EXPORTS $dll | Out-String
+          Write-Host $exports
+          foreach ($sym in @("DllGetClassObject", "DllCanUnloadNow", "DllRegisterServer", "DllUnregisterServer", "DllInstall")) {
+            if ($exports -notmatch "\b$sym\b") {
+              throw "Missing required COM export: $sym"
+            }
+          }
+
+      - name: Upload DLL and assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: md-previewer-windows-x64
+          path: |
+            target/release/md_previewer_handler.dll
+            assets/mermaid.min.js
+            assets/highlight.min.js
+            LICENSE
+            THIRD_PARTY_LICENSES.md

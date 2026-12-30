@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches VERSION
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          $tag = "${{ github.ref_name }}"
+          if ($tag -ne "v$version") {
+            throw "Tag '$tag' does not match VERSION '$version'"
+          }
+          echo "VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Fetch pinned JS assets
+        shell: pwsh
+        run: ./scripts/fetch-assets.ps1
+
+      - name: Build release DLL
+        run: cargo build --release --workspace
+
+      - name: Package portable ZIP and Inno Setup installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $stage = "dist\portable"
+          New-Item -ItemType Directory -Force -Path "$stage\assets" | Out-Null
+          Copy-Item "target\release\md_previewer_handler.dll" "$stage\"
+          Copy-Item "assets\mermaid.min.js" "$stage\assets\"
+          Copy-Item "assets\highlight.min.js" "$stage\assets\"
+          Copy-Item "LICENSE", "THIRD_PARTY_LICENSES.md", "README.md" "$stage\"
+
+          $zipPath = "dist\MDPreviewer-$env:VERSION-x64-portable.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            $env:Path += ";${env:ProgramFiles(x86)}\Inno Setup 6"
+          }
+          iscc "/DAppVersion=$env:VERSION" installer\md-previewer.iss
+
+          $exePath = "dist\MDPreviewer-$env:VERSION-x64-setup.exe"
+          foreach ($f in @($zipPath, $exePath)) {
+            $hash = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path -Leaf $f)" | Out-File -Encoding ascii "$f.sha256"
+          }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/MDPreviewer-*-x64-setup.exe
+            dist/MDPreviewer-*-x64-setup.exe.sha256
+            dist/MDPreviewer-*-x64-portable.zip
+            dist/MDPreviewer-*-x64-portable.zip.sha256

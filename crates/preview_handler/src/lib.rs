@@ -1,0 +1,204 @@
+pub mod navigation;
+
+#[cfg(windows)]
+mod handler;
+#[cfg(windows)]
+mod registry;
+#[cfg(windows)]
+mod webview;
+
+#[cfg(windows)]
+mod com_server {
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use windows::Win32::Foundation::{
+        CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_POINTER, HMODULE, MAX_PATH,
+        S_FALSE, S_OK,
+    };
+    use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
+    use windows::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
+    use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+    use windows_core::{implement, IUnknown, Interface, Ref, BOOL, GUID, HRESULT, PCWSTR};
+
+    use crate::handler::MarkdownPreviewHandler;
+    use crate::registry;
+
+    /// Stable CLSID for MD Previewer (`{E8B7A4F1-6C3D-4A92-9F5E-2B8C1D4E7A30}`).
+    pub const CLSID_MD_PREVIEW_HANDLER: GUID =
+        GUID::from_u128(0xe8b7a4f1_6c3d_4a92_9f5e_2b8c1d4e7a30);
+
+    pub const CLSID_MD_PREVIEW_HANDLER_STR: &str = "{E8B7A4F1-6C3D-4A92-9F5E-2B8C1D4E7A30}";
+
+    static MODULE_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static ACTIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn module_handle() -> HMODULE {
+        HMODULE(MODULE_HANDLE.load(Ordering::Acquire) as *mut c_void)
+    }
+
+    pub fn increment_object_count() {
+        ACTIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn decrement_object_count() {
+        ACTIVE_OBJECTS.fetch_sub(1, Ordering::Release);
+    }
+
+    /// Resolves the full filesystem path of `md_previewer_handler.dll`.
+    pub fn dll_path() -> Option<PathBuf> {
+        let hmodule = module_handle();
+        if hmodule.0.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; MAX_PATH as usize];
+        loop {
+            let len = unsafe { GetModuleFileNameW(Some(hmodule), &mut buf) } as usize;
+            if len == 0 {
+                return None;
+            }
+            if len < buf.len() {
+                buf.truncate(len);
+                return Some(PathBuf::from(String::from_utf16_lossy(&buf)));
+            }
+            buf.resize(buf.len() * 2, 0);
+        }
+    }
+
+    /// Returns the sibling `assets/` directory next to `md_previewer_handler.dll`.
+    pub fn assets_dir() -> Option<PathBuf> {
+        dll_path()?.parent().map(|dir| dir.join("assets"))
+    }
+
+    #[implement(IClassFactory)]
+    struct PreviewHandlerClassFactory;
+
+    impl PreviewHandlerClassFactory {
+        fn new() -> Self {
+            increment_object_count();
+            Self
+        }
+    }
+
+    impl Drop for PreviewHandlerClassFactory {
+        fn drop(&mut self) {
+            decrement_object_count();
+        }
+    }
+
+    impl IClassFactory_Impl for PreviewHandlerClassFactory_Impl {
+        fn CreateInstance(
+            &self,
+            punkouter: Ref<'_, IUnknown>,
+            riid: *const GUID,
+            ppvobject: *mut *mut c_void,
+        ) -> windows_core::Result<()> {
+            if ppvobject.is_null() || riid.is_null() {
+                return Err(E_POINTER.into());
+            }
+            unsafe { *ppvobject = std::ptr::null_mut() };
+            if punkouter.is_some() {
+                return Err(CLASS_E_NOAGGREGATION.into());
+            }
+
+            let handler: IUnknown = MarkdownPreviewHandler::new().into();
+            unsafe { handler.query(riid, ppvobject).ok() }
+        }
+
+        fn LockServer(&self, flock: BOOL) -> windows_core::Result<()> {
+            if flock.as_bool() {
+                increment_object_count();
+            } else {
+                decrement_object_count();
+            }
+            Ok(())
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn DllMain(
+        hinst: HMODULE,
+        reason: u32,
+        _reserved: *mut c_void,
+    ) -> BOOL {
+        if reason == DLL_PROCESS_ATTACH {
+            MODULE_HANDLE.store(hinst.0 as usize, Ordering::Release);
+            unsafe {
+                let _ = DisableThreadLibraryCalls(hinst);
+            }
+        }
+        BOOL(1)
+    }
+
+    /// # Safety
+    /// Called by the COM runtime with valid pointers `rclsid`, `riid`, and `ppv`.
+    #[no_mangle]
+    pub unsafe extern "system" fn DllGetClassObject(
+        rclsid: *const GUID,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        std::panic::catch_unwind(|| {
+            if ppv.is_null() || rclsid.is_null() || riid.is_null() {
+                return E_POINTER;
+            }
+            unsafe { *ppv = std::ptr::null_mut() };
+            let clsid = unsafe { *rclsid };
+            if clsid != CLSID_MD_PREVIEW_HANDLER {
+                return CLASS_E_CLASSNOTAVAILABLE;
+            }
+            let factory: IClassFactory = PreviewHandlerClassFactory::new().into();
+            unsafe { factory.query(riid, ppv) }
+        })
+        .unwrap_or(E_FAIL)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn DllCanUnloadNow() -> HRESULT {
+        if ACTIVE_OBJECTS.load(Ordering::Acquire) == 0 {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn DllRegisterServer() -> HRESULT {
+        std::panic::catch_unwind(|| match registry::register_per_user() {
+            Ok(()) => S_OK,
+            Err(e) => e.code(),
+        })
+        .unwrap_or(E_FAIL)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn DllUnregisterServer() -> HRESULT {
+        std::panic::catch_unwind(|| match registry::unregister_per_user() {
+            Ok(()) => S_OK,
+            Err(e) => e.code(),
+        })
+        .unwrap_or(E_FAIL)
+    }
+
+    /// Supports `regsvr32 /n /i:user md_previewer_handler.dll` and `/u /n /i:user`.
+    #[no_mangle]
+    pub extern "system" fn DllInstall(b_install: BOOL, _psz_cmdline: PCWSTR) -> HRESULT {
+        if b_install.as_bool() {
+            DllRegisterServer()
+        } else {
+            DllUnregisterServer()
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use com_server::{
+    DllCanUnloadNow, DllGetClassObject, DllInstall, DllMain, DllRegisterServer, DllUnregisterServer,
+};
+
+#[cfg(windows)]
+pub(crate) use com_server::{
+    assets_dir, decrement_object_count, dll_path, increment_object_count, module_handle,
+    CLSID_MD_PREVIEW_HANDLER_STR,
+};

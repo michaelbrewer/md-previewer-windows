@@ -1,0 +1,9 @@
+/target/
+/dist/
+/assets/*.js
+/assets/*.tmp*
+*.pdb
+*.exp
+*.lib
+.DS_Store
+Thumbs.db
