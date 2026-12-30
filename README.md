@@ -1,6 +1,6 @@
 ---
 title: MD Previewer for Windows
-platform: Windows 11 (x64)
+platform: Windows 11 (x64 & ARM64)
 license: MIT
 ---
 
@@ -22,23 +22,23 @@ By default, Windows File Explorer shows Markdown files as unformatted plain text
 
 ## Requirements
 
-- **Windows 11 (x64)** with the built-in **Microsoft Edge WebView2 Runtime** (preinstalled on Windows 11).
+- **Windows 11 (x64 or ARM64)** with the built-in **Microsoft Edge WebView2 Runtime** (preinstalled on Windows 11). Native ARM64 builds are provided for Snapdragon Copilot+ PCs and Apple Silicon VMs because Windows 11 ARM64's `prevhost.exe` requires a native ARM64 DLL.
 
 ## Install
 
 ### Option 1 — Per-User Installer (Recommended)
 
-Download `MDPreviewer-<version>-x64-setup.exe` from [Releases](https://github.com/michaelbrewer/md-previewer-windows/releases) and run it. No Administrator elevation is required — it installs into `%LOCALAPPDATA%\MDPreviewer` and registers the Preview Handler under `HKCU`.
+Download `MDPreviewer-<version>-windows-x64-setup.exe` (or `MDPreviewer-<version>-windows-arm64-setup.exe` for Windows on ARM) from [Releases](https://github.com/michaelbrewer/md-previewer-windows/releases) and run it. No Administrator elevation is required — it installs into `%LOCALAPPDATA%\MDPreviewer` and registers the Preview Handler under `HKCU`.
 
 Silent install (for scripts or `winget`):
 
 ```powershell
-.\MDPreviewer-0.1.0-x64-setup.exe /VERYSILENT /NORESTART
+.\MDPreviewer-0.1.0-windows-x64-setup.exe /VERYSILENT /NORESTART
 ```
 
 ### Option 2 — Portable ZIP
 
-1. Download and extract `MDPreviewer-<version>-x64-portable.zip` to a permanent folder (keeping `md_previewer_handler.dll` next to `assets\mermaid.min.js` and `assets\highlight.min.js`).
+1. Download and extract `MDPreviewer-<version>-windows-x64-portable.zip` (or `-arm64-portable.zip`) to a permanent folder (keeping `md_previewer_handler.dll` next to `assets\mermaid.min.js` and `assets\highlight.min.js`).
 2. Register per-user (no Admin needed):
    ```powershell
    regsvr32 .\md_previewer_handler.dll

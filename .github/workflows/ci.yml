@@ -7,41 +7,58 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          targets: ${{ matrix.target }}
           components: clippy
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
 
       - name: Run unit and integration tests
-        run: cargo test --workspace
+        run: cargo test --workspace --target ${{ matrix.target }}
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+          cargo clippy --workspace --features md_previewer_handler/test-hooks --all-targets --target ${{ matrix.target }} -- -D warnings
 
       - name: Fetch pinned JS assets
         shell: pwsh
         run: ./scripts/fetch-assets.ps1
 
-      - name: Build release DLL
-        run: cargo build --release --workspace
+      - name: Build clean production release DLL
+        run: cargo build --release -p md_previewer_handler --target ${{ matrix.target }}
 
-      - name: Verify COM DLL exports
+      - name: Verify production COM DLL exports
         shell: pwsh
         run: |
-          $dll = "target\release\md_previewer_handler.dll"
+          $dll = "target\${{ matrix.target }}\release\md_previewer_handler.dll"
           if (-not (Test-Path $dll)) { throw "Missing $dll" }
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -property installationPath
           $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe |
-            Where-Object { $_.FullName -match 'Hostx64\\x64' } |
+            Where-Object { $_.FullName -match 'Host(arm64|x64)\\(arm64|x64)' } |
             Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
           $exports = & $dumpbin /EXPORTS $dll | Out-String
           Write-Host $exports
           foreach ($sym in @("DllGetClassObject", "DllCanUnloadNow", "DllRegisterServer", "DllUnregisterServer", "DllInstall")) {
@@ -49,14 +66,47 @@ jobs:
               throw "Missing required COM export: $sym"
             }
           }
+          if ($exports -match "\bMdPreviewerTestGetState\b") {
+            throw "Production release DLL must not export test-hooks symbol MdPreviewerTestGetState"
+          }
 
-      - name: Upload DLL and assets artifact
+      - name: Verify per-user regsvr32 register and unregister
+        shell: pwsh
+        run: |
+          $dll = (Resolve-Path "target\${{ matrix.target }}\release\md_previewer_handler.dll").Path
+          $clsidKey = "HKCU:\Software\Classes\CLSID\{E8B7A4F1-6C3D-4A92-9F5E-2B8C1D4E7A30}"
+          $mdKey = "HKCU:\Software\Classes\.md\shellex\{8895b1c6-b41f-4c1c-a562-0d564250836f}"
+
+          $reg = Start-Process regsvr32.exe -ArgumentList "/s", "`"$dll`"" -Wait -PassThru
+          if ($reg.ExitCode -ne 0) { throw "regsvr32 /s failed with exit code $($reg.ExitCode)" }
+          if (-not (Test-Path $clsidKey)) { throw "CLSID key not created after regsvr32" }
+          if (-not (Test-Path $mdKey)) { throw ".md shellex key not created after regsvr32" }
+
+          $unreg = Start-Process regsvr32.exe -ArgumentList "/u", "/s", "`"$dll`"" -Wait -PassThru
+          if ($unreg.ExitCode -ne 0) { throw "regsvr32 /u /s failed with exit code $($unreg.ExitCode)" }
+          if (Test-Path $clsidKey) { throw "CLSID key remained after regsvr32 /u" }
+          if (Test-Path $mdKey) { throw ".md shellex key remained after regsvr32 /u" }
+
+      - name: Build and run live WebView2 COM smoke test + Light/Dark screenshots
+        shell: pwsh
+        env:
+          MD_PREVIEWER_DISABLE_GPU: "1"
+        run: |
+          cargo build --features test-hooks -p md_previewer_handler --target ${{ matrix.target }}
+          $smokeDir = "target\${{ matrix.target }}\debug"
+          New-Item -ItemType Directory -Force -Path "$smokeDir\assets" | Out-Null
+          Copy-Item "assets\mermaid.min.js", "assets\highlight.min.js" "$smokeDir\assets\" -Force
+          & "$smokeDir\preview_smoke.exe" --dll "$smokeDir\md_previewer_handler.dll" --out-dir "dist\screenshots-${{ matrix.arch }}"
+
+      - name: Upload DLL, assets, and screenshots
         uses: actions/upload-artifact@v4
         with:
-          name: md-previewer-windows-x64
+          name: md-previewer-windows-${{ matrix.arch }}
           path: |
-            target/release/md_previewer_handler.dll
+            target/${{ matrix.target }}/release/md_previewer_handler.dll
             assets/mermaid.min.js
             assets/highlight.min.js
+            dist/screenshots-${{ matrix.arch }}/preview-dark.png
+            dist/screenshots-${{ matrix.arch }}/preview-light.png
             LICENSE
             THIRD_PARTY_LICENSES.md

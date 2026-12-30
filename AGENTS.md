@@ -39,10 +39,16 @@ Concise engineering invariants for maintaining this Windows 11 COM Preview Handl
 # Run all cross-platform unit & integration tests (macOS / Linux / Windows)
 cargo test --workspace
 
-# Cross-check all Windows COM / Win32 / WebView2 code from macOS/Linux
+# Cross-check all Windows COM / Win32 / WebView2 code (x64 & ARM64, clean & test-hooks)
 cargo check --workspace --target x86_64-pc-windows-msvc
+cargo check --workspace --features md_previewer_handler/test-hooks --target x86_64-pc-windows-msvc
+cargo check --workspace --target aarch64-pc-windows-msvc
+cargo check --workspace --features md_previewer_handler/test-hooks --target aarch64-pc-windows-msvc
 
-# Lint everything cleanly
+# Lint everything cleanly across host, x64, and ARM64
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --target x86_64-pc-windows-msvc -- -D warnings
+cargo clippy --workspace --features md_previewer_handler/test-hooks --target x86_64-pc-windows-msvc -- -D warnings
+cargo clippy --workspace --target aarch64-pc-windows-msvc -- -D warnings
+cargo clippy --workspace --features md_previewer_handler/test-hooks --target aarch64-pc-windows-msvc -- -D warnings
 ```

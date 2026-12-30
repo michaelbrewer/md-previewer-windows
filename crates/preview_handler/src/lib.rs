@@ -202,12 +202,30 @@ mod com_server {
             DllUnregisterServer()
         }
     }
+
+    /// Test-only export used by `preview_smoke` to inspect live WebView2 DOM state and capture
+    /// Light/Dark screenshots via `CapturePreview`. Not compiled into production release DLLs.
+    ///
+    /// # Safety
+    /// Must be called on the STA UI thread with valid optional out-pointers.
+    #[cfg(feature = "test-hooks")]
+    #[no_mangle]
+    pub unsafe extern "system" fn MdPreviewerTestGetState(
+        out_webview: *mut *mut c_void,
+        out_ready_gen: *mut u64,
+    ) -> HRESULT {
+        std::panic::catch_unwind(|| webview::test_get_state(out_webview, out_ready_gen))
+            .unwrap_or(E_FAIL)
+    }
 }
 
 #[cfg(windows)]
 pub use com_server::{
     DllCanUnloadNow, DllGetClassObject, DllInstall, DllMain, DllRegisterServer, DllUnregisterServer,
 };
+
+#[cfg(all(windows, feature = "test-hooks"))]
+pub use com_server::MdPreviewerTestGetState;
 
 #[cfg(windows)]
 pub(crate) use com_server::{

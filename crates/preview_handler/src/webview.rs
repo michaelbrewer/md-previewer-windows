@@ -64,6 +64,36 @@ static HOST_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static MERMAID_JS: OnceLock<Option<String>> = OnceLock::new();
 static HLJS_JS: OnceLock<Option<String>> = OnceLock::new();
 
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static TEST_HOOK_STATE: RefCell<(Option<ICoreWebView2>, u64)> = const { RefCell::new((None, 0)) };
+}
+
+#[cfg(feature = "test-hooks")]
+pub(crate) fn test_get_state(
+    out_webview: *mut *mut c_void,
+    out_ready_gen: *mut u64,
+) -> windows_core::HRESULT {
+    use windows::Win32::Foundation::S_OK;
+    use windows_core::Interface;
+
+    TEST_HOOK_STATE.with(|slot| {
+        let state = slot.borrow();
+        if !out_ready_gen.is_null() {
+            unsafe { *out_ready_gen = state.1 };
+        }
+        if !out_webview.is_null() {
+            let ptr = state
+                .0
+                .as_ref()
+                .map(|wv| wv.clone().into_raw())
+                .unwrap_or(std::ptr::null_mut());
+            unsafe { *out_webview = ptr };
+        }
+    });
+    S_OK
+}
+
 pub fn unregister_host_window_class(hinst: HMODULE) {
     if HOST_CLASS_REGISTERED.swap(false, Ordering::AcqRel) {
         unsafe {
@@ -471,11 +501,24 @@ impl WebViewHost {
             .unwrap_or(PCWSTR::null());
 
         // Block all live DNS resolution inside WebView2 so offline previews never leak DNS queries.
+        let browser_args = {
+            let base = r#"--host-resolver-rules="MAP * ~NOTFOUND""#;
+            #[cfg(feature = "test-hooks")]
+            {
+                if std::env::var("MD_PREVIEWER_DISABLE_GPU").as_deref() == Ok("1") {
+                    format!("{base} --disable-gpu")
+                } else {
+                    base.to_string()
+                }
+            }
+            #[cfg(not(feature = "test-hooks"))]
+            {
+                base.to_string()
+            }
+        };
         let env_opts = CoreWebView2EnvironmentOptions::default();
         unsafe {
-            env_opts.set_additional_browser_arguments(
-                r#"--host-resolver-rules="MAP * ~NOTFOUND""#.to_string(),
-            );
+            env_opts.set_additional_browser_arguments(browser_args);
         }
         let env_opts: ICoreWebView2EnvironmentOptions = env_opts.into();
 
@@ -538,6 +581,10 @@ impl WebViewHost {
 
                         if let Ok(webview) = unsafe { controller.CoreWebView2() } {
                             Self::configure_webview(&host_for_ctrl, &controller, &webview);
+                            #[cfg(feature = "test-hooks")]
+                            TEST_HOOK_STATE.with(|slot| {
+                                slot.borrow_mut().0 = Some(webview.clone());
+                            });
                             let gen = {
                                 let mut host = host_for_ctrl.borrow_mut();
                                 host.controller = Some(controller);
@@ -864,6 +911,10 @@ impl WebViewHost {
                         if generation != active.to_string() {
                             return Ok(());
                         }
+                        #[cfg(feature = "test-hooks")]
+                        TEST_HOOK_STATE.with(|slot| {
+                            slot.borrow_mut().1 = active;
+                        });
                         let frag = host
                             .current_doc
                             .as_mut()
@@ -1171,6 +1222,10 @@ impl WebViewHost {
     /// Cleanly tears down WebView2, pending deferrals, worker channel, and child host HWND.
     /// Drops the `RefCell` borrow completely before calling `Close()` or `DestroyWindow()`.
     pub fn unload(host_rc: &Rc<RefCell<Self>>) {
+        #[cfg(feature = "test-hooks")]
+        TEST_HOOK_STATE.with(|slot| {
+            *slot.borrow_mut() = (None, 0);
+        });
         let (env, pending, controller, hwnd) = {
             let mut host = host_rc.borrow_mut();
             host.active_generation.fetch_add(1, Ordering::AcqRel);

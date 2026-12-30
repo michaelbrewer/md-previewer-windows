@@ -1,6 +1,18 @@
 #ifndef AppVersion
   #define AppVersion "0.1.0"
 #endif
+#ifndef TargetArch
+  #define TargetArch "x64"
+#endif
+#ifndef DllPath
+  #define DllPath "..\target\release\md_previewer_handler.dll"
+#endif
+
+#if TargetArch == "arm64"
+  #define InnoArch "arm64"
+#else
+  #define InnoArch "x64compatible"
+#endif
 
 #define AppName "MD Previewer"
 #define AppPublisher "Michael Brewer"
@@ -20,10 +32,10 @@ AppUpdatesURL={#AppURL}
 DefaultDirName={localappdata}\MDPreviewer
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#InnoArch}
+ArchitecturesInstallIn64BitMode={#InnoArch}
 OutputDir=..\dist
-OutputBaseFilename=MDPreviewer-{#AppVersion}-x64-setup
+OutputBaseFilename=MDPreviewer-{#AppVersion}-windows-{#TargetArch}-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -32,7 +44,7 @@ UninstallDisplayName={#AppName}
 LicenseFile=..\LICENSE
 
 [Files]
-Source: "..\target\release\md_previewer_handler.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "{#DllPath}"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "..\assets\mermaid.min.js"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\assets\highlight.min.js"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
