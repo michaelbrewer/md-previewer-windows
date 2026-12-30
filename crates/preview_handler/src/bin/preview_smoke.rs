@@ -311,6 +311,9 @@ regsvr32 md_previewer_handler.dll
         if !dll_path.is_file() {
             return Err(format!("missing handler DLL at {}", dll_path.display()));
         }
+        // Canonicalize paths before the handler resets process CWD to %TEMP% for WebView2.
+        let dll_path = fs::canonicalize(&dll_path)
+            .map_err(|e| format!("canonicalize dll {}: {e}", dll_path.display()))?;
         let assets_dir = dll_path
             .parent()
             .ok_or_else(|| "DLL has no parent dir".to_string())?
@@ -323,6 +326,8 @@ regsvr32 md_previewer_handler.dll
         }
         fs::create_dir_all(&out_dir)
             .map_err(|e| format!("create out_dir {}: {e}", out_dir.display()))?;
+        let out_dir = fs::canonicalize(&out_dir)
+            .map_err(|e| format!("canonicalize out_dir {}: {e}", out_dir.display()))?;
 
         let fixture = TempFixture::create()?;
 
