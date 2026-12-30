@@ -70,10 +70,10 @@ Place `assets\mermaid.min.js` and `assets\highlight.min.js` in an `assets\` subf
 
 ## Security & Offline Design
 
-- **Strict CSP & disabled page JS:** Every rendered document carries `Content-Security-Policy: default-src 'none'; img-src https://mdlocal.invalid data:; style-src 'unsafe-inline'; font-src data:;`, and WebView2 sets `IsScriptEnabled(false)`, `AreDefaultScriptDialogsEnabled(false)`, `AreDevToolsEnabled(false)`, `IsStatusBarEnabled(false)`, and `AreHostObjectsAllowed(false)`. Only our pinned local Mermaid, Highlight.js, Copy, and Back scripts run via `AddScriptToExecuteOnDocumentCreated`.
+- **Strict CSP + HTML sanitizer + hardened WebView2:** Every rendered document carries `Content-Security-Policy: default-src 'none'; img-src https://mdlocal.invalid data:; style-src 'unsafe-inline'; font-src data:;`, and our canonical HTML allowlist escapes all untrusted tags and inline event handlers (`on*`). WebView2 keeps `IsScriptEnabled(true)` so host-injected Mermaid, Highlight.js, Copy, and Back event listeners/timers run reliably in Blink while CSP `default-src 'none'` blocks page `<script>` and inline handlers; dialogs, DevTools, status bar, and host objects are disabled, and `--host-resolver-rules="MAP * ~NOTFOUND"` prevents Chromium from emitting outbound DNS queries.
 - **In-memory virtual origins:** Rendered HTML is streamed directly from memory via `WebResourceRequested` on `https://mdpreview.invalid/doc/<generation>` (no temporary HTML files on disk and no `NavigateToString` size limit). Any outbound or unrecognized request is blocked with `403 Forbidden`.
 - **No remote tracking pixels:** Remote `http://` / `https://` images are never fetched and render as clean `.img-placeholder` badges.
-- **Bounded local assets:** Local relative images are symlink-resolved (`canonicalize`) strictly inside the `.md` file's own folder, capped at 30 per document (2 MB SVG / 25 MB raster), decoded off the UI thread on a single serialized worker, and automatically downscaled to ≤1920px. Clickable relative `.md` links are symlink-resolved inside `%USERPROFILE%`, restricted to Markdown extensions, and mapped to opaque `https://mdlink.invalid/doc/<token>` URLs (raw Markdown links to `*.invalid` are neutered to `#`).
+- **Bounded local assets:** Local relative images are symlink-resolved (`canonicalize`) strictly inside the `.md` file's own folder, capped at 30 per document (2 MB SVG/AVIF, 25 MB PNG/JPEG/GIF/WebP), decoded off the UI thread on a single serialized worker, and automatically downscaled to ≤1920px. Clickable relative `.md` links are symlink-resolved inside `%USERPROFILE%` (or inside the file's own folder for repos outside `%USERPROFILE%`, such as `D:\projects\`), restricted to Markdown extensions, and mapped to opaque `https://mdlink.invalid/doc/<token>` URLs (raw Markdown links to `*.invalid`, protocol-relative `//`, and backslash spoofs are neutered to `#`).
 - **Low-IL `prevhost.exe` isolation:** Runs inside Windows' default `prevhost.exe` surrogate (`{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}`) with WebView2's `userDataFolder` placed in `%USERPROFILE%\AppData\LocalLow\MDPreviewer\WebView2` and working directory reset to `%TEMP%` so browsed folders are never locked.
 - **Memory caps:** Markdown reads are capped at 10 MB (with UTF-8, UTF-16 LE/BE BOM, and Latin-1 decoding plus a truncation callout).
 
@@ -85,7 +85,6 @@ Place `assets\mermaid.min.js` and `assets\highlight.min.js` in an `assets\` subf
 | `crates/preview_handler/` | Windows 11 COM Preview Handler DLL (`md_previewer_handler.dll`) hosting WebView2 inside `prevhost.exe` |
 | `scripts/fetch-assets.ps1` | Downloads SHA-256-verified `mermaid.min.js` (11.17.2) and `highlight.min.js` (11.13.0) |
 | `installer/md-previewer.iss` | Inno Setup per-user Windows 11 installer (silent `/VERYSILENT` / `winget`-ready) |
-| `msix/AppxManifest.xml` | Declarative MSIX manifest (`com:SurrogateServer` + `desktop2:DesktopPreviewHandler`) |
 
 ## License
 

@@ -295,6 +295,7 @@ pub fn canonical_inline_html(raw: &str, state: &mut TagState) -> Option<String> 
 /// Any other HTML tag causes the whole block to render safely escaped.
 pub fn sanitize_html_block(raw: &str, state: &mut TagState) -> Option<String> {
     let stripped = strip_html_comments(raw);
+    let saw_comment = stripped.len() != raw.len();
     if stripped.trim().is_empty() {
         return Some(String::new());
     }
@@ -319,7 +320,7 @@ pub fn sanitize_html_block(raw: &str, state: &mut TagState) -> Option<String> {
         }
     }
 
-    if !saw_allowed_tag {
+    if !saw_allowed_tag && !saw_comment {
         return None;
     }
     *state = pending_state;
@@ -344,10 +345,8 @@ fn strip_html_comments(input: &str) -> String {
                 break;
             }
         }
-        let next = rest[1..]
-            .find("<!--")
-            .map(|idx| idx + 1)
-            .unwrap_or(rest.len());
+        // `strip_prefix("<!--")` was None, so `find` cannot return 0 and always lands on a UTF-8 boundary.
+        let next = rest.find("<!--").unwrap_or(rest.len());
         result.push_str(&rest[..next]);
         rest = &rest[next..];
     }

@@ -173,7 +173,6 @@ dependencies = [
  "comrak",
  "image",
  "percent-encoding",
- "serde_json",
 ]
 
 [[package]]

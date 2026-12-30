@@ -57,4 +57,4 @@ Root: HKCU; Subkey: "Software\Classes\.mkd\shellex\{#PreviewHandlerIID}"; ValueT
 Root: HKCU; Subkey: "Software\Classes\.mkdn\shellex\{#PreviewHandlerIID}"; ValueType: string; ValueName: ""; ValueData: "{#HandlerCLSID}"; Flags: uninsdeletekey
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{userappdata}\..\LocalLow\MDPreviewer"
+Type: filesandordirs; Name: "{localappdata}\..\LocalLow\MDPreviewer"

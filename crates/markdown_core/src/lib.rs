@@ -14,8 +14,7 @@ pub use html_sanitizer::{is_safe_html_id, TagState};
 pub use local_assets::{
     default_link_root, load_image_data, resolve_safe_asset, resolve_safe_markdown_link,
     LocalImageAsset, ResolvedMarkdownLink, ALLOWED_IMAGE_MIMES, ALLOWED_MARKDOWN_EXTENSIONS,
-    ALLOWED_RASTER_MIMES, LOCAL_IMAGE_HOST, LOCAL_IMAGE_ORIGIN, LOCAL_LINK_HOST, LOCAL_LINK_ORIGIN,
-    MAX_IMAGES_PER_DOCUMENT, MAX_LINKS_PER_DOCUMENT, MAX_PIXEL_SIZE, MAX_RASTER_FILE_BYTES,
-    MAX_SVG_BYTES, PREVIEW_DOC_HOST, PREVIEW_DOC_ORIGIN,
+    LOCAL_IMAGE_ORIGIN, LOCAL_LINK_ORIGIN, MAX_IMAGES_PER_DOCUMENT, MAX_LINKS_PER_DOCUMENT,
+    MAX_PIXEL_SIZE, MAX_RASTER_FILE_BYTES, MAX_SVG_BYTES, PREVIEW_DOC_ORIGIN,
 };
 pub use renderer::{escape_html, render, slugify, RenderOptions, RenderedMarkdown};

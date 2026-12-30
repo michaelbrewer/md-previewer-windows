@@ -19,11 +19,11 @@ mod com_server {
     };
     use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
     use windows::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
-    use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+    use windows::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
     use windows_core::{implement, IUnknown, Interface, Ref, BOOL, GUID, HRESULT, PCWSTR};
 
     use crate::handler::MarkdownPreviewHandler;
-    use crate::registry;
+    use crate::{registry, webview};
 
     /// Stable CLSID for MD Previewer (`{E8B7A4F1-6C3D-4A92-9F5E-2B8C1D4E7A30}`).
     pub const CLSID_MD_PREVIEW_HANDLER: GUID =
@@ -34,16 +34,25 @@ mod com_server {
     static MODULE_HANDLE: AtomicUsize = AtomicUsize::new(0);
     static ACTIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
 
+    /// RAII guard keeping `DllCanUnloadNow` returning `S_FALSE` while any COM object,
+    /// `WebViewHost`, or background image worker thread is still alive.
+    pub(crate) struct ObjectGuard;
+
+    impl ObjectGuard {
+        pub(crate) fn new() -> Self {
+            ACTIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
+            Self
+        }
+    }
+
+    impl Drop for ObjectGuard {
+        fn drop(&mut self) {
+            ACTIVE_OBJECTS.fetch_sub(1, Ordering::Release);
+        }
+    }
+
     pub fn module_handle() -> HMODULE {
         HMODULE(MODULE_HANDLE.load(Ordering::Acquire) as *mut c_void)
-    }
-
-    pub fn increment_object_count() {
-        ACTIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn decrement_object_count() {
-        ACTIVE_OBJECTS.fetch_sub(1, Ordering::Release);
     }
 
     /// Resolves the full filesystem path of `md_previewer_handler.dll`.
@@ -72,18 +81,15 @@ mod com_server {
     }
 
     #[implement(IClassFactory)]
-    struct PreviewHandlerClassFactory;
+    struct PreviewHandlerClassFactory {
+        _guard: ObjectGuard,
+    }
 
     impl PreviewHandlerClassFactory {
         fn new() -> Self {
-            increment_object_count();
-            Self
-        }
-    }
-
-    impl Drop for PreviewHandlerClassFactory {
-        fn drop(&mut self) {
-            decrement_object_count();
+            Self {
+                _guard: ObjectGuard::new(),
+            }
         }
     }
 
@@ -108,9 +114,9 @@ mod com_server {
 
         fn LockServer(&self, flock: BOOL) -> windows_core::Result<()> {
             if flock.as_bool() {
-                increment_object_count();
+                ACTIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
             } else {
-                decrement_object_count();
+                ACTIVE_OBJECTS.fetch_sub(1, Ordering::Release);
             }
             Ok(())
         }
@@ -120,13 +126,19 @@ mod com_server {
     pub extern "system" fn DllMain(
         hinst: HMODULE,
         reason: u32,
-        _reserved: *mut c_void,
+        reserved: *mut c_void,
     ) -> BOOL {
-        if reason == DLL_PROCESS_ATTACH {
-            MODULE_HANDLE.store(hinst.0 as usize, Ordering::Release);
-            unsafe {
-                let _ = DisableThreadLibraryCalls(hinst);
+        match reason {
+            DLL_PROCESS_ATTACH => {
+                MODULE_HANDLE.store(hinst.0 as usize, Ordering::Release);
+                unsafe {
+                    let _ = DisableThreadLibraryCalls(hinst);
+                }
             }
+            DLL_PROCESS_DETACH if reserved.is_null() => {
+                webview::unregister_host_window_class(hinst);
+            }
+            _ => {}
         }
         BOOL(1)
     }
@@ -199,6 +211,5 @@ pub use com_server::{
 
 #[cfg(windows)]
 pub(crate) use com_server::{
-    assets_dir, decrement_object_count, dll_path, increment_object_count, module_handle,
-    CLSID_MD_PREVIEW_HANDLER_STR,
+    assets_dir, dll_path, module_handle, ObjectGuard, CLSID_MD_PREVIEW_HANDLER_STR,
 };

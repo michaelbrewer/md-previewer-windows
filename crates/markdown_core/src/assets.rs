@@ -127,9 +127,7 @@ pub fn highlight_init_script() -> &'static str {
             text: 'plaintext',
             'c#': 'csharp',
             'c++': 'cpp',
-            'obj-c': 'objectivec',
-            ps1: 'powershell',
-            pwsh: 'powershell'
+            'obj-c': 'objectivec'
         };
 
         document.querySelectorAll('pre code[class*="language-"]').forEach((el) => {

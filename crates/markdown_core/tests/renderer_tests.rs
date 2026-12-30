@@ -55,6 +55,11 @@ author: Alice
 3. Third item
 4. Fourth item
 
+Zero-based list:
+
+0. Zero item
+1. One item
+
 | Left | Center | Right |
 | :--- | :---: | ---: |
 | A | B | 1 |
@@ -81,6 +86,7 @@ let x = 1 < 2
     assert!(result.html.contains("<input type=\"checkbox\" disabled>"));
     assert!(result.html.contains("class=\"task-list-item is-checked\""));
     assert!(result.html.contains("<ol start=\"3\">"));
+    assert!(result.html.contains("<ol start=\"0\">"));
     assert!(result.html.contains("style=\"text-align:left\""));
     assert!(result.html.contains("style=\"text-align:center\""));
     assert!(result.html.contains("style=\"text-align:right\""));
@@ -391,6 +397,10 @@ Inline <b>tag</b> here.
 [spoof1](https://mdlink.invalid/doc/1)
 [spoof2](https://MDLOCAL.INVALID./img/1)
 [spoof3](https://mdpreview.invalid/doc/1)
+[spoof4](//mdlink.invalid/doc/1)
+[spoof5](https://mdlink.invalid\doc/1)
+[spoof6](https:\\mdlink.invalid/doc/1)
+[ctrl](https://exa&#x09;mple.com/ok)
 [mail](mailto:hi@example.com)
 [anchor](#section-1)
 [safe](https://example.com "Example")
@@ -411,6 +421,10 @@ Inline <b>tag</b> here.
     assert!(result.html.contains("<a href=\"#\">spoof1</a>"));
     assert!(result.html.contains("<a href=\"#\">spoof2</a>"));
     assert!(result.html.contains("<a href=\"#\">spoof3</a>"));
+    assert!(result.html.contains("<a href=\"#\">spoof4</a>"));
+    assert!(result.html.contains("<a href=\"#\">spoof5</a>"));
+    assert!(result.html.contains("<a href=\"#\">spoof6</a>"));
+    assert!(result.html.contains("href=\"https://example.com/ok\""));
     assert!(result.html.contains("href=\"mailto:hi@example.com\""));
     assert!(result.html.contains("href=\"#section-1\""));
     assert!(result
@@ -685,4 +699,71 @@ fn mermaid_init_script_posts_generation_token() {
     assert!(mermaid_init_script(0).contains("generation: '0'"));
     assert!(mermaid_init_script(42).contains("generation: '42'"));
     assert!(mermaid_init_script(42).contains("window.chrome?.webview?.postMessage"));
+}
+
+#[test]
+fn strips_html_comments_around_multibyte_utf8_without_panicking() {
+    let md = "<div><!-- secret-a -->🚀</div>\n\n<!-- secret-b -->é\n\n<div>é<!-- secret-c -->🎉</div>\n";
+    let result = render(md, &RenderOptions::default());
+    assert!(!result.html.contains("secret-a"));
+    assert!(!result.html.contains("secret-b"));
+    assert!(!result.html.contains("secret-c"));
+    assert!(result.html.contains("<div>🚀</div>"));
+    assert!(result.html.contains("é"));
+    assert!(result.html.contains("<div>é🎉</div>"));
+}
+
+#[test]
+fn resolves_chained_canonicalized_base_dir_and_outside_profile_fallback() {
+    let root = TempDir::new("chained");
+    let sub = root.path().join("docs").join("sub");
+    fs::create_dir_all(sub.join("img")).unwrap();
+    fs::write(sub.join("img").join("pic.png"), [0x89, 0x50, 0x4E, 0x47]).unwrap();
+    fs::write(sub.join("sibling.md"), "# Sibling").unwrap();
+    fs::write(root.path().join("docs").join("parent.md"), "# Parent").unwrap();
+
+    // Canonicalized base_dir (simulating follow-link navigation where base_dir came from canonicalize).
+    let canon_sub = fs::canonicalize(&sub).unwrap();
+    let img_asset = resolve_safe_asset("./img/pic.png", &canon_sub).expect("chained sub image");
+    assert_eq!(img_asset.mime, "image/png");
+
+    let parent_link = markdown_core::resolve_safe_markdown_link(
+        "../parent.md#sec",
+        &canon_sub,
+        Some(root.path()),
+    )
+    .expect("chained parent markdown link");
+    assert_eq!(
+        parent_link.path.file_name().and_then(|s| s.to_str()),
+        Some("parent.md")
+    );
+    assert_eq!(parent_link.fragment.as_deref(), Some("sec"));
+
+    // Outside USERPROFILE/HOME (temp dir) with `allowed_root = None`: falls back to `base_directory`
+    // itself so sibling/child links resolve while `../parent.md` is blocked.
+    let home = markdown_core::default_link_root().and_then(|h| fs::canonicalize(h).ok());
+    if home.as_ref().is_none_or(|h| !canon_sub.starts_with(h)) {
+        let sib = markdown_core::resolve_safe_markdown_link("sibling.md", &canon_sub, None)
+            .expect("sibling link outside home should resolve via base_directory fallback");
+        assert_eq!(sib.path.file_name().and_then(|s| s.to_str()), Some("sibling.md"));
+        assert!(
+            markdown_core::resolve_safe_markdown_link("../parent.md", &canon_sub, None).is_none(),
+            "parent traversal outside fallback base_directory should be blocked"
+        );
+    }
+
+    // AVIF obeys the 2 MB cap and passes through untouched when small.
+    let small_avif = b"\x00\x00\x00\x1cftypavif";
+    fs::write(sub.join("tiny.avif"), small_avif).unwrap();
+    let avif_asset = resolve_safe_asset("tiny.avif", &canon_sub).expect("small avif");
+    let (avif_data, avif_mime) = load_image_data(&avif_asset).expect("load small avif");
+    assert_eq!(avif_mime, "image/avif");
+    assert_eq!(avif_data, small_avif);
+
+    fs::write(
+        sub.join("huge.avif"),
+        vec![0u8; (MAX_SVG_BYTES + 1) as usize],
+    )
+    .unwrap();
+    assert!(resolve_safe_asset("huge.avif", &canon_sub).is_none());
 }

@@ -1,8 +1,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use markdown_core::{
@@ -12,17 +13,20 @@ use markdown_core::{
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2WebResourceRequestedEventArgs,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2WebResourceRequestedEventArgs, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 use webview2_com::{
     take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, WebMessageReceivedEventHandler,
-    WebResourceRequestedEventHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
-use windows::Win32::Foundation::{E_FAIL, GlobalFree, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    E_FAIL, GlobalFree, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::Storage::FileSystem::GetTempPathW;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -39,9 +43,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, MoveWindow,
-    PostMessageW, RegisterClassW, SetParent, SetWindowLongPtrW, CREATESTRUCTW, GWLP_USERDATA,
-    SW_SHOWNORMAL, WM_APP, WM_NCCREATE, WM_NCDESTROY, WM_SIZE, WNDCLASSW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_VISIBLE,
+    PostMessageW, RegisterClassW, SetParent, SetWindowLongPtrW, UnregisterClassW, CREATESTRUCTW,
+    GWLP_USERDATA, SW_SHOWNORMAL, WM_APP, WM_NCCREATE, WM_NCDESTROY, WM_SIZE, WNDCLASSW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
 };
 use windows_core::{w, PCWSTR, PWSTR};
 
@@ -49,16 +53,24 @@ use crate::navigation::{
     classify_resource_request, decide_navigation, parse_web_message, preview_document_url,
     scroll_to_fragment_script, NavigationDecision, NavigationHistory, ResourceRequest, WebMessage,
 };
-use crate::{assets_dir, module_handle};
+use crate::{assets_dir, module_handle, ObjectGuard};
 
 const HOST_WINDOW_CLASS: PCWSTR = w!("MDPreviewerWebView2Host");
 const WM_APP_IMAGE_READY: u32 = WM_APP + 1;
 const WM_APP_NAVIGATE_LOCAL: u32 = WM_APP + 2;
 const WM_APP_NAVIGATE_BACK: u32 = WM_APP + 3;
 
-static REGISTER_CLASS: OnceLock<()> = OnceLock::new();
+static HOST_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static MERMAID_JS: OnceLock<Option<String>> = OnceLock::new();
 static HLJS_JS: OnceLock<Option<String>> = OnceLock::new();
+
+pub fn unregister_host_window_class(hinst: HMODULE) {
+    if HOST_CLASS_REGISTERED.swap(false, Ordering::AcqRel) {
+        unsafe {
+            let _ = UnregisterClassW(HOST_WINDOW_CLASS, Some(hinst.into()));
+        }
+    }
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -125,7 +137,12 @@ fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
         std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
         let _ = GlobalUnlock(hmem);
 
-        if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(windows::Win32::Foundation::HANDLE(hmem.0))).is_err() {
+        if SetClipboardData(
+            CF_UNICODETEXT.0 as u32,
+            Some(windows::Win32::Foundation::HANDLE(hmem.0)),
+        )
+        .is_err()
+        {
             let _ = GlobalFree(Some(hmem));
         }
         let _ = CloseClipboard();
@@ -175,10 +192,13 @@ impl ImageDecoderWorker {
         let (tx, rx) = mpsc::channel::<ImageJob>();
         let completed = Arc::new(Mutex::new(VecDeque::new()));
         let completed_bg = Arc::clone(&completed);
+        let thread_guard = ObjectGuard::new();
 
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("md-image-loader".to_string())
             .spawn(move || {
+                // Keep the DLL locked in memory until this worker thread exits.
+                let _guard = thread_guard;
                 while let Ok(job) = rx.recv() {
                     let loaded = if active_generation.load(Ordering::Acquire) == job.generation {
                         load_image_data(&job.asset)
@@ -195,12 +215,16 @@ impl ImageDecoderWorker {
                         }
                         let hwnd = HWND(job.host_hwnd as *mut _);
                         unsafe {
-                            let _ = PostMessageW(Some(hwnd), WM_APP_IMAGE_READY, WPARAM(0), LPARAM(0));
+                            let _ =
+                                PostMessageW(Some(hwnd), WM_APP_IMAGE_READY, WPARAM(0), LPARAM(0));
                         }
                     }
                 }
             })
-            .ok();
+            .is_err()
+        {
+            // Spawn failed: `rx` was dropped above so `tx.send` returns `Err` cleanly.
+        }
 
         Self { tx, completed }
     }
@@ -215,16 +239,18 @@ pub struct ActiveDocument {
 }
 
 /// Owns the child host HWND, WebView2 environment/controller, script registrations, and navigation state.
-/// Always accessed on the STA UI thread of `prevhost.exe`.
+/// Always accessed on the STA UI thread of `prevhost.exe`, and NEVER kept borrowed across Win32/COM calls.
 pub struct WebViewHost {
+    _guard: ObjectGuard,
     host_hwnd: Option<HWND>,
     rect: RECT,
     environment: Option<ICoreWebView2Environment>,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
     initializing: bool,
+    active_init_id: u64,
     active_generation: Arc<AtomicU64>,
-    registered_script_ids: Vec<String>,
+    registered_script_id: Option<String>,
     current_doc: Option<ActiveDocument>,
     history: NavigationHistory,
     next_image_request_id: u64,
@@ -236,14 +262,16 @@ pub struct WebViewHost {
 impl WebViewHost {
     pub fn new() -> Rc<RefCell<Self>> {
         Rc::new(RefCell::new(Self {
+            _guard: ObjectGuard::new(),
             host_hwnd: None,
             rect: RECT::default(),
             environment: None,
             controller: None,
             webview: None,
             initializing: false,
+            active_init_id: 0,
             active_generation: Arc::new(AtomicU64::new(0)),
-            registered_script_ids: Vec::new(),
+            registered_script_id: None,
             current_doc: None,
             history: NavigationHistory::default(),
             next_image_request_id: 0,
@@ -257,9 +285,13 @@ impl WebViewHost {
         self.host_hwnd
     }
 
-    pub fn set_window_bounds(&mut self, parent: HWND, rect: RECT) {
-        self.rect = rect;
-        if let Some(hwnd) = self.host_hwnd {
+    pub fn set_window_bounds(host_rc: &Rc<RefCell<Self>>, parent: HWND, rect: RECT) {
+        let hwnd = {
+            let mut host = host_rc.borrow_mut();
+            host.rect = rect;
+            host.host_hwnd
+        };
+        if let Some(hwnd) = hwnd {
             unsafe {
                 let _ = SetParent(hwnd, Some(parent));
                 let _ = MoveWindow(
@@ -271,13 +303,17 @@ impl WebViewHost {
                     true,
                 );
             }
-            self.sync_controller_bounds();
+            Self::sync_controller_bounds(host_rc);
         }
     }
 
-    pub fn set_rect(&mut self, rect: RECT) {
-        self.rect = rect;
-        if let Some(hwnd) = self.host_hwnd {
+    pub fn set_rect(host_rc: &Rc<RefCell<Self>>, rect: RECT) {
+        let hwnd = {
+            let mut host = host_rc.borrow_mut();
+            host.rect = rect;
+            host.host_hwnd
+        };
+        if let Some(hwnd) = hwnd {
             unsafe {
                 let _ = MoveWindow(
                     hwnd,
@@ -288,26 +324,35 @@ impl WebViewHost {
                     true,
                 );
             }
-            self.sync_controller_bounds();
+            Self::sync_controller_bounds(host_rc);
         }
     }
 
-    pub fn focus(&self) {
-        if let Some(ref controller) = self.controller {
+    pub fn focus(host_rc: &Rc<RefCell<Self>>) {
+        let (controller, hwnd) = {
+            let host = host_rc.borrow();
+            (host.controller.clone(), host.host_hwnd)
+        };
+        if let Some(controller) = controller {
             unsafe {
                 let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }
-        } else if let Some(hwnd) = self.host_hwnd {
+        } else if let Some(hwnd) = hwnd {
             unsafe {
                 let _ = SetFocus(Some(hwnd));
             }
         }
     }
 
-    fn sync_controller_bounds(&self) {
-        let (Some(hwnd), Some(ref controller)) = (self.host_hwnd, &self.controller) else {
+    fn sync_controller_bounds(host_rc: &Rc<RefCell<Self>>) {
+        let Ok(host) = host_rc.try_borrow() else {
             return;
         };
+        let (Some(hwnd), Some(controller)) = (host.host_hwnd, host.controller.clone()) else {
+            return;
+        };
+        drop(host);
+
         let mut client = RECT::default();
         if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
             unsafe {
@@ -316,14 +361,18 @@ impl WebViewHost {
         }
     }
 
-    fn ensure_host_window(host_rc: &Rc<RefCell<Self>>, parent: HWND, rect: RECT) -> windows_core::Result<HWND> {
+    fn ensure_host_window(
+        host_rc: &Rc<RefCell<Self>>,
+        parent: HWND,
+        rect: RECT,
+    ) -> windows_core::Result<HWND> {
         if let Some(existing) = host_rc.borrow().host_hwnd {
-            host_rc.borrow_mut().set_window_bounds(parent, rect);
+            Self::set_window_bounds(host_rc, parent, rect);
             return Ok(existing);
         }
 
         let hinst = module_handle();
-        REGISTER_CLASS.get_or_init(|| {
+        if !HOST_CLASS_REGISTERED.load(Ordering::Acquire) {
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(host_wnd_proc),
                 hInstance: hinst.into(),
@@ -334,10 +383,12 @@ impl WebViewHost {
             unsafe {
                 RegisterClassW(&wc);
             }
-        });
+            HOST_CLASS_REGISTERED.store(true, Ordering::Release);
+        }
 
-        // Ownership of this raw Rc clone is released in `WM_NCDESTROY`.
-        let raw_host = Rc::into_raw(Rc::clone(host_rc)) as *const std::ffi::c_void;
+        // Pass a borrowed pointer to `host_rc`; `WM_NCCREATE` creates the single owned `Rc::into_raw`
+        // clone stored in `GWLP_USERDATA` and released exactly once in `WM_NCDESTROY`.
+        let create_param = (host_rc as *const Rc<RefCell<Self>>) as *const c_void;
         let width = (rect.right - rect.left).max(1);
         let height = (rect.bottom - rect.top).max(1);
 
@@ -354,21 +405,12 @@ impl WebViewHost {
                 Some(parent),
                 None,
                 Some(hinst.into()),
-                Some(raw_host),
+                Some(create_param),
             )
-        };
-
-        let hwnd = match hwnd {
-            Ok(h) if !h.0.is_null() => h,
-            Ok(_) => {
-                unsafe { drop(Rc::from_raw(raw_host as *const RefCell<Self>)) };
-                return Err(E_FAIL.into());
-            }
-            Err(e) => {
-                unsafe { drop(Rc::from_raw(raw_host as *const RefCell<Self>)) };
-                return Err(e);
-            }
-        };
+        }?;
+        if hwnd.0.is_null() {
+            return Err(E_FAIL.into());
+        }
 
         {
             let mut h = host_rc.borrow_mut();
@@ -388,13 +430,13 @@ impl WebViewHost {
         clear_history: bool,
     ) -> windows_core::Result<()> {
         let host_hwnd = Self::ensure_host_window(host_rc, parent, rect)?;
+        Self::cancel_pending_images(host_rc);
 
-        let generation = {
+        let (generation, has_webview, initializing) = {
             let mut host = host_rc.borrow_mut();
             if clear_history {
                 host.history.clear();
             }
-            host.cancel_pending_images();
             let gen = host.active_generation.fetch_add(1, Ordering::AcqRel) + 1;
             host.current_doc = Some(ActiveDocument {
                 rendered,
@@ -402,11 +444,8 @@ impl WebViewHost {
                 pending_fragment: None,
                 waiting_for_mermaid: false,
             });
-            gen
+            (gen, host.webview.is_some(), host.initializing)
         };
-
-        let has_webview = host_rc.borrow().webview.is_some();
-        let initializing = host_rc.borrow().initializing;
 
         if has_webview {
             Self::navigate_current_document(host_rc, generation);
@@ -417,10 +456,11 @@ impl WebViewHost {
     }
 
     fn init_webview2(host_rc: &Rc<RefCell<Self>>, host_hwnd: HWND) {
-        let init_generation = {
+        let my_init_id = {
             let mut host = host_rc.borrow_mut();
             host.initializing = true;
-            host.active_generation.load(Ordering::Acquire)
+            host.active_init_id = host.active_init_id.wrapping_add(1);
+            host.active_init_id
         };
 
         reset_cwd_to_temp();
@@ -430,34 +470,52 @@ impl WebViewHost {
             .map(|w| PCWSTR(w.as_ptr()))
             .unwrap_or(PCWSTR::null());
 
+        // Block all live DNS resolution inside WebView2 so offline previews never leak DNS queries.
+        let env_opts = CoreWebView2EnvironmentOptions::default();
+        unsafe {
+            env_opts.set_additional_browser_arguments(
+                r#"--host-resolver-rules="MAP * ~NOTFOUND""#.to_string(),
+            );
+        }
+        let env_opts: ICoreWebView2EnvironmentOptions = env_opts.into();
+
         let host_for_env = Rc::clone(host_rc);
         let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
             move |result, env| {
+                let clear_init_if_current = |host_ref: &Rc<RefCell<Self>>| {
+                    let mut host = host_ref.borrow_mut();
+                    if host.active_init_id == my_init_id {
+                        host.initializing = false;
+                    }
+                };
+
                 if result.is_err() {
-                    host_for_env.borrow_mut().initializing = false;
+                    clear_init_if_current(&host_for_env);
                     return Ok(());
                 }
                 let Some(env) = env else {
-                    host_for_env.borrow_mut().initializing = false;
+                    clear_init_if_current(&host_for_env);
                     return Ok(());
                 };
 
-                // Abort cleanly if Unload() ran while environment creation was in flight.
+                // Abort cleanly if Unload() or a newer init superseded this attempt.
                 {
-                    let host = host_for_env.borrow();
-                    if host.host_hwnd != Some(host_hwnd)
-                        || host.active_generation.load(Ordering::Acquire) < init_generation
-                    {
+                    let mut host = host_for_env.borrow_mut();
+                    if host.host_hwnd != Some(host_hwnd) || host.active_init_id != my_init_id {
                         return Ok(());
                     }
+                    host.environment = Some(env.clone());
                 }
-
-                host_for_env.borrow_mut().environment = Some(env.clone());
 
                 let host_for_ctrl = Rc::clone(&host_for_env);
                 let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                     move |ctrl_res, controller| {
-                        host_for_ctrl.borrow_mut().initializing = false;
+                        {
+                            let mut host = host_for_ctrl.borrow_mut();
+                            if host.active_init_id == my_init_id {
+                                host.initializing = false;
+                            }
+                        }
                         if ctrl_res.is_err() {
                             return Ok(());
                         }
@@ -467,7 +525,9 @@ impl WebViewHost {
 
                         let still_alive = {
                             let host = host_for_ctrl.borrow();
-                            host.host_hwnd == Some(host_hwnd) && host.current_doc.is_some()
+                            host.host_hwnd == Some(host_hwnd)
+                                && host.active_init_id == my_init_id
+                                && host.current_doc.is_some()
                         };
                         if !still_alive {
                             unsafe {
@@ -482,17 +542,17 @@ impl WebViewHost {
                                 let mut host = host_for_ctrl.borrow_mut();
                                 host.controller = Some(controller);
                                 host.webview = Some(webview);
-                                host.sync_controller_bounds();
                                 host.active_generation.load(Ordering::Acquire)
                             };
+                            Self::sync_controller_bounds(&host_for_ctrl);
                             Self::navigate_current_document(&host_for_ctrl, gen);
                         }
                         Ok(())
                     },
                 ));
 
-                unsafe {
-                    let _ = env.CreateCoreWebView2Controller(host_hwnd, &ctrl_handler);
+                if unsafe { env.CreateCoreWebView2Controller(host_hwnd, &ctrl_handler) }.is_err() {
+                    clear_init_if_current(&host_for_env);
                 }
                 Ok(())
             },
@@ -502,12 +562,15 @@ impl WebViewHost {
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
                 udf_ptr,
-                None,
+                &env_opts,
                 &env_handler,
             )
         };
         if create_res.is_err() {
-            host_rc.borrow_mut().initializing = false;
+            let mut host = host_rc.borrow_mut();
+            if host.active_init_id == my_init_id {
+                host.initializing = false;
+            }
         }
     }
 
@@ -519,7 +582,10 @@ impl WebViewHost {
         unsafe {
             let _ = controller.SetIsVisible(true);
             if let Ok(settings) = webview.Settings() {
-                let _ = settings.SetIsScriptEnabled(false);
+                // Keep IsScriptEnabled(true) so host-injected Mermaid/Highlight.js/Copy/Back
+                // event listeners and timers work in Blink; page `<script>` and inline `on*`
+                // handlers are blocked by our strict HTML sanitizer + `default-src 'none'` CSP.
+                let _ = settings.SetIsScriptEnabled(true);
                 let _ = settings.SetAreDefaultScriptDialogsEnabled(false);
                 let _ = settings.SetAreDevToolsEnabled(false);
                 let _ = settings.SetIsStatusBarEnabled(false);
@@ -538,12 +604,20 @@ impl WebViewHost {
             let Some(args) = args else {
                 return Ok(());
             };
+            let env = host_for_res.borrow().environment.clone();
+
             let uri = unsafe {
                 let Ok(req) = args.Request() else {
+                    if let Some(ref env) = env {
+                        Self::set_empty_response(env, &args, 403, "Forbidden");
+                    }
                     return Ok(());
                 };
                 let mut pwstr = PWSTR::null();
                 if req.Uri(&mut pwstr).is_err() {
+                    if let Some(ref env) = env {
+                        Self::set_empty_response(env, &args, 403, "Forbidden");
+                    }
                     return Ok(());
                 }
                 take_pwstr(pwstr)
@@ -553,64 +627,89 @@ impl WebViewHost {
             match classify_resource_request(&uri, gen) {
                 ResourceRequest::PassThrough => {}
                 ResourceRequest::CurrentDocument => {
-                    let host = host_for_res.borrow();
-                    if let (Some(ref env), Some(ref doc)) = (&host.environment, &host.current_doc) {
-                        Self::set_bytes_response(
-                            env,
-                            &args,
-                            200,
-                            "OK",
-                            "text/html; charset=utf-8",
-                            doc.rendered.html.as_bytes(),
-                        );
-                    } else if let Some(ref env) = host.environment {
-                        Self::set_empty_response(env, &args, 404, "Not Found");
+                    let html_bytes = {
+                        let host = host_for_res.borrow();
+                        host.current_doc
+                            .as_ref()
+                            .map(|d| d.rendered.html.as_bytes().to_vec())
+                    };
+                    if let Some(ref env) = env {
+                        if let Some(bytes) = html_bytes {
+                            Self::set_bytes_response(
+                                env,
+                                &args,
+                                200,
+                                "OK",
+                                "text/html; charset=utf-8",
+                                &bytes,
+                            );
+                        } else {
+                            Self::set_empty_response(env, &args, 404, "Not Found");
+                        }
                     }
                 }
                 ResourceRequest::LocalImage { token } => {
-                    let mut host = host_for_res.borrow_mut();
-                    let asset = host
-                        .current_doc
-                        .as_ref()
-                        .and_then(|d| d.rendered.local_images.get(&token))
-                        .cloned();
-                    let Some(asset) = asset else {
-                        if let Some(ref env) = host.environment {
+                    let (asset, host_hwnd) = {
+                        let host = host_for_res.borrow();
+                        let asset = host
+                            .current_doc
+                            .as_ref()
+                            .and_then(|d| d.rendered.local_images.get(&token))
+                            .cloned();
+                        (asset, host.host_hwnd)
+                    };
+                    let (Some(asset), Some(host_hwnd)) = (asset, host_hwnd) else {
+                        if let Some(ref env) = env {
                             Self::set_empty_response(env, &args, 404, "Not Found");
                         }
                         return Ok(());
                     };
-                    let Some(host_hwnd) = host.host_hwnd else {
-                        return Ok(());
-                    };
                     let Ok(deferral) = (unsafe { args.GetDeferral() }) else {
+                        if let Some(ref env) = env {
+                            Self::set_empty_response(env, &args, 500, "Internal Error");
+                        }
                         return Ok(());
                     };
 
-                    host.next_image_request_id = host.next_image_request_id.wrapping_add(1);
-                    let request_id = host.next_image_request_id;
-                    host.pending_images.insert(
-                        request_id,
-                        PendingImageRequest {
+                    let send_result = {
+                        let mut host = host_for_res.borrow_mut();
+                        host.next_image_request_id = host.next_image_request_id.wrapping_add(1);
+                        let request_id = host.next_image_request_id;
+                        host.pending_images.insert(
+                            request_id,
+                            PendingImageRequest {
+                                generation: gen,
+                                args: args.clone(),
+                                deferral: deferral.clone(),
+                            },
+                        );
+                        let active_gen_arc = Arc::clone(&host.active_generation);
+                        let worker = host
+                            .image_worker
+                            .get_or_insert_with(|| ImageDecoderWorker::start(active_gen_arc));
+                        let res = worker.tx.send(ImageJob {
+                            request_id,
                             generation: gen,
-                            args,
-                            deferral,
-                        },
-                    );
-                    let active_gen_arc = Arc::clone(&host.active_generation);
-                    let worker = host
-                        .image_worker
-                        .get_or_insert_with(|| ImageDecoderWorker::start(active_gen_arc));
-                    let _ = worker.tx.send(ImageJob {
-                        request_id,
-                        generation: gen,
-                        asset,
-                        host_hwnd: host_hwnd.0 as usize,
-                    });
+                            asset,
+                            host_hwnd: host_hwnd.0 as usize,
+                        });
+                        if res.is_err() {
+                            host.pending_images.remove(&request_id);
+                        }
+                        res
+                    };
+
+                    if send_result.is_err() {
+                        if let Some(ref env) = env {
+                            Self::set_empty_response(env, &args, 404, "Not Found");
+                        }
+                        unsafe {
+                            let _ = deferral.Complete();
+                        }
+                    }
                 }
                 ResourceRequest::Block => {
-                    let host = host_for_res.borrow();
-                    if let Some(ref env) = host.environment {
+                    if let Some(ref env) = env {
                         Self::set_empty_response(env, &args, 403, "Forbidden");
                     }
                 }
@@ -650,9 +749,12 @@ impl WebViewHost {
                     unsafe {
                         let _ = args.SetCancel(true);
                     }
-                    let mut host = host_for_nav.borrow_mut();
-                    host.pending_local_nav = Some((path, fragment));
-                    if let Some(hwnd) = host.host_hwnd {
+                    let hwnd = {
+                        let mut host = host_for_nav.borrow_mut();
+                        host.pending_local_nav = Some((path, fragment));
+                        host.host_hwnd
+                    };
+                    if let Some(hwnd) = hwnd {
                         unsafe {
                             let _ = PostMessageW(
                                 Some(hwnd),
@@ -741,12 +843,14 @@ impl WebViewHost {
 
             match msg {
                 WebMessage::Copy { text } => {
-                    if let Some(hwnd) = host_for_msg.borrow().host_hwnd {
+                    let hwnd = host_for_msg.borrow().host_hwnd;
+                    if let Some(hwnd) = hwnd {
                         copy_text_to_clipboard(hwnd, &text);
                     }
                 }
                 WebMessage::Back => {
-                    if let Some(hwnd) = host_for_msg.borrow().host_hwnd {
+                    let hwnd = host_for_msg.borrow().host_hwnd;
+                    if let Some(hwnd) = hwnd {
                         unsafe {
                             let _ =
                                 PostMessageW(Some(hwnd), WM_APP_NAVIGATE_BACK, WPARAM(0), LPARAM(0));
@@ -789,19 +893,12 @@ impl WebViewHost {
     }
 
     fn navigate_current_document(host_rc: &Rc<RefCell<Self>>, generation: u64) {
-        let (webview, scripts) = {
+        let (webview, old_script_id, combined_script) = {
             let mut host = host_rc.borrow_mut();
             let Some(webview) = host.webview.clone() else {
                 return;
             };
-
-            // Remove scripts from the previous render so unused libraries never run on plain docs.
-            for id in host.registered_script_ids.drain(..) {
-                let id_w = to_wide(&id);
-                unsafe {
-                    let _ = webview.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(id_w.as_ptr()));
-                }
-            }
+            let old_script_id = host.registered_script_id.take();
 
             let Some(ref mut doc) = host.current_doc else {
                 return;
@@ -833,64 +930,111 @@ impl WebViewHost {
                 scripts.push(nav_back_script().to_string());
             }
 
-            (webview, scripts)
+            let combined = if scripts.is_empty() {
+                None
+            } else {
+                Some(scripts.join("\n;\n"))
+            };
+            (webview, old_script_id, combined)
         };
 
-        for script in scripts {
-            let script_w = to_wide(&script);
-            let host_for_id = Rc::clone(host_rc);
-            let wv_for_stale = webview.clone();
-            let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
-                move |res, id| {
-                    if res.is_ok() && !id.is_empty() {
-                        let mut host = host_for_id.borrow_mut();
-                        if host.active_generation.load(Ordering::Acquire) == generation {
-                            host.registered_script_ids.push(id);
-                        } else {
-                            let id_w = to_wide(&id);
-                            unsafe {
-                                let _ = wv_for_stale
-                                    .RemoveScriptToExecuteOnDocumentCreated(PCWSTR(id_w.as_ptr()));
-                            }
-                        }
-                    }
-                    Ok(())
-                },
-            ));
+        if let Some(old_id) = old_script_id {
+            let id_w = to_wide(&old_id);
             unsafe {
-                let _ = webview.AddScriptToExecuteOnDocumentCreated(
-                    PCWSTR(script_w.as_ptr()),
-                    &handler,
-                );
+                let _ = webview.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(id_w.as_ptr()));
             }
         }
 
-        let url = preview_document_url(generation);
-        let url_w = to_wide(&url);
-        unsafe {
-            let _ = webview.Navigate(PCWSTR(url_w.as_ptr()));
+        let Some(combined_script) = combined_script else {
+            let url = preview_document_url(generation);
+            let url_w = to_wide(&url);
+            unsafe {
+                let _ = webview.Navigate(PCWSTR(url_w.as_ptr()));
+            }
+            return;
+        };
+
+        // Register all document scripts in a single call and invoke `Navigate()` inside the
+        // completion callback so the new document never races script registration.
+        let script_w = to_wide(&combined_script);
+        let host_for_cb = Rc::clone(host_rc);
+        let wv_for_cb = webview.clone();
+        let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+            move |res, id| {
+                let should_navigate = {
+                    let mut host = host_for_cb.borrow_mut();
+                    if host.active_generation.load(Ordering::Acquire) != generation {
+                        false
+                    } else {
+                        if res.is_ok() && !id.is_empty() {
+                            host.registered_script_id = Some(id.clone());
+                        } else if let Some(ref mut doc) = host.current_doc {
+                            doc.waiting_for_mermaid = false;
+                        }
+                        true
+                    }
+                };
+
+                if !should_navigate {
+                    if res.is_ok() && !id.is_empty() {
+                        let id_w = to_wide(&id);
+                        unsafe {
+                            let _ = wv_for_cb
+                                .RemoveScriptToExecuteOnDocumentCreated(PCWSTR(id_w.as_ptr()));
+                        }
+                    }
+                    return Ok(());
+                }
+
+                let url = preview_document_url(generation);
+                let url_w = to_wide(&url);
+                unsafe {
+                    let _ = wv_for_cb.Navigate(PCWSTR(url_w.as_ptr()));
+                }
+                Ok(())
+            },
+        ));
+
+        if unsafe {
+            webview.AddScriptToExecuteOnDocumentCreated(PCWSTR(script_w.as_ptr()), &handler)
+        }
+        .is_err()
+        {
+            if let Some(ref mut doc) = host_rc.borrow_mut().current_doc {
+                doc.waiting_for_mermaid = false;
+            }
+            let url = preview_document_url(generation);
+            let url_w = to_wide(&url);
+            unsafe {
+                let _ = webview.Navigate(PCWSTR(url_w.as_ptr()));
+            }
         }
     }
 
-    fn handle_local_navigation(host_rc: &Rc<RefCell<Self>>) {
-        let Some((target_path, fragment)) = host_rc.borrow_mut().pending_local_nav.take() else {
-            return;
-        };
+    fn open_local_file(
+        host_rc: &Rc<RefCell<Self>>,
+        target_path: PathBuf,
+        fragment: Option<String>,
+        push_current_to_history: bool,
+    ) {
         let Ok(markdown) = read_markdown_from_path(&target_path) else {
             return;
         };
-
         let title = target_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("Markdown Preview");
         let base_dir = target_path.parent();
 
+        Self::cancel_pending_images(host_rc);
+
         let generation = {
             let mut host = host_rc.borrow_mut();
-            // Push previous file onto history ONLY after reading the target succeeded.
-            if let Some(prev) = host.current_doc.as_ref().and_then(|d| d.current_file.clone()) {
-                host.history.push(prev);
+            if push_current_to_history {
+                // Push previous file onto history ONLY after reading the target succeeded.
+                if let Some(prev) = host.current_doc.as_ref().and_then(|d| d.current_file.clone()) {
+                    host.history.push(prev);
+                }
             }
             let can_go_back = !host.history.is_empty();
             let rendered = render(
@@ -902,7 +1046,6 @@ impl WebViewHost {
                     can_go_back,
                 },
             );
-            host.cancel_pending_images();
             let gen = host.active_generation.fetch_add(1, Ordering::AcqRel) + 1;
             host.current_doc = Some(ActiveDocument {
                 rendered,
@@ -916,71 +1059,38 @@ impl WebViewHost {
         Self::navigate_current_document(host_rc, generation);
     }
 
-    fn handle_navigate_back(host_rc: &Rc<RefCell<Self>>) {
-        let Some(prev_path) = host_rc.borrow_mut().history.pop() else {
-            return;
-        };
-        let Ok(markdown) = read_markdown_from_path(&prev_path) else {
-            return;
-        };
-        let title = prev_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Markdown Preview");
-        let base_dir = prev_path.parent();
-
-        let generation = {
+    fn drain_completed_images(host_rc: &Rc<RefCell<Self>>) {
+        let (env, active_gen, ready_items) = {
             let mut host = host_rc.borrow_mut();
-            let can_go_back = !host.history.is_empty();
-            let rendered = render(
-                &markdown,
-                &RenderOptions {
-                    title,
-                    base_directory: base_dir,
-                    link_root: None,
-                    can_go_back,
+            let finished: Vec<CompletedImage> = match host.image_worker.as_ref() {
+                Some(worker) => match worker.completed.lock() {
+                    Ok(mut q) => q.drain(..).collect(),
+                    Err(_) => return,
                 },
-            );
-            host.cancel_pending_images();
-            let gen = host.active_generation.fetch_add(1, Ordering::AcqRel) + 1;
-            host.current_doc = Some(ActiveDocument {
-                rendered,
-                current_file: Some(prev_path),
-                pending_fragment: None,
-                waiting_for_mermaid: false,
-            });
-            gen
+                None => return,
+            };
+            let env = host.environment.clone();
+            let active_gen = host.active_generation.load(Ordering::Acquire);
+            let mut ready = Vec::with_capacity(finished.len());
+            for item in finished {
+                if let Some(pending) = host.pending_images.remove(&item.request_id) {
+                    ready.push((pending, item));
+                }
+            }
+            (env, active_gen, ready)
         };
 
-        Self::navigate_current_document(host_rc, generation);
-    }
-
-    fn drain_completed_images(&mut self) {
-        let finished: Vec<CompletedImage> = {
-            let Some(ref worker) = self.image_worker else {
-                return;
-            };
-            let Ok(mut queue) = worker.completed.lock() else {
-                return;
-            };
-            queue.drain(..).collect()
-        };
-
-        let active_gen = self.active_generation.load(Ordering::Acquire);
-        for item in finished {
-            let Some(pending) = self.pending_images.remove(&item.request_id) else {
-                continue;
-            };
-            if pending.generation == active_gen && item.generation == active_gen {
-                if let Some(ref env) = self.environment {
+        for (pending, item) in ready_items {
+            if let Some(ref env) = env {
+                if pending.generation == active_gen && item.generation == active_gen {
                     if let Some((bytes, mime)) = item.data {
                         Self::set_bytes_response(env, &pending.args, 200, "OK", &mime, &bytes);
                     } else {
                         Self::set_empty_response(env, &pending.args, 404, "Not Found");
                     }
+                } else {
+                    Self::set_empty_response(env, &pending.args, 404, "Not Found");
                 }
-            } else if let Some(ref env) = self.environment {
-                Self::set_empty_response(env, &pending.args, 404, "Not Found");
             }
             unsafe {
                 let _ = pending.deferral.Complete();
@@ -988,10 +1098,16 @@ impl WebViewHost {
         }
     }
 
-    fn cancel_pending_images(&mut self) {
-        let pending = std::mem::take(&mut self.pending_images);
+    fn cancel_pending_images(host_rc: &Rc<RefCell<Self>>) {
+        let (env, pending) = {
+            let mut host = host_rc.borrow_mut();
+            (
+                host.environment.clone(),
+                std::mem::take(&mut host.pending_images),
+            )
+        };
         for (_, req) in pending {
-            if let Some(ref env) = self.environment {
+            if let Some(ref env) = env {
                 Self::set_empty_response(env, &req.args, 404, "Not Found");
             }
             unsafe {
@@ -1009,13 +1125,14 @@ impl WebViewHost {
         bytes: &[u8],
     ) {
         let Some(stream) = (unsafe { SHCreateMemStream(Some(bytes)) }) else {
+            Self::set_empty_response(env, args, 500, "Internal Error");
             return;
         };
         let reason_w = to_wide(reason);
         let headers_w = to_wide(&format!(
             "Content-Type: {content_type}\r\nCache-Control: no-store"
         ));
-        if let Ok(resp) = unsafe {
+        match unsafe {
             env.CreateWebResourceResponse(
                 &stream,
                 status,
@@ -1023,9 +1140,10 @@ impl WebViewHost {
                 PCWSTR(headers_w.as_ptr()),
             )
         } {
-            unsafe {
+            Ok(resp) => unsafe {
                 let _ = args.SetResponse(&resp);
-            }
+            },
+            Err(_) => Self::set_empty_response(env, args, 500, "Internal Error"),
         }
     }
 
@@ -1051,25 +1169,42 @@ impl WebViewHost {
     }
 
     /// Cleanly tears down WebView2, pending deferrals, worker channel, and child host HWND.
-    pub fn unload(&mut self) {
-        self.active_generation.fetch_add(1, Ordering::AcqRel);
-        self.initializing = false;
-        self.pending_local_nav = None;
-        self.cancel_pending_images();
-        self.image_worker = None;
-        self.registered_script_ids.clear();
-        self.current_doc = None;
-        self.history.clear();
+    /// Drops the `RefCell` borrow completely before calling `Close()` or `DestroyWindow()`.
+    pub fn unload(host_rc: &Rc<RefCell<Self>>) {
+        let (env, pending, controller, hwnd) = {
+            let mut host = host_rc.borrow_mut();
+            host.active_generation.fetch_add(1, Ordering::AcqRel);
+            host.active_init_id = host.active_init_id.wrapping_add(1);
+            host.initializing = false;
+            host.pending_local_nav = None;
+            let pending = std::mem::take(&mut host.pending_images);
+            host.image_worker = None;
+            host.registered_script_id = None;
+            host.current_doc = None;
+            host.history.clear();
+            let controller = host.controller.take();
+            host.webview = None;
+            let env = host.environment.take();
+            let hwnd = host.host_hwnd.take();
+            (env, pending, controller, hwnd)
+        };
 
-        if let Some(controller) = self.controller.take() {
+        for (_, req) in pending {
+            if let Some(ref env) = env {
+                Self::set_empty_response(env, &req.args, 404, "Not Found");
+            }
+            unsafe {
+                let _ = req.deferral.Complete();
+            }
+        }
+
+        if let Some(controller) = controller {
             unsafe {
                 let _ = controller.Close();
             }
         }
-        self.webview = None;
-        self.environment = None;
 
-        if let Some(hwnd) = self.host_hwnd.take() {
+        if let Some(hwnd) = hwnd {
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -1083,46 +1218,57 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = lparam.0 as *const CREATESTRUCTW;
-        if !cs.is_null() {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
-        }
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WebViewHost>;
-    if !ptr.is_null() {
-        if msg == WM_NCDESTROY {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Rc::from_raw(ptr));
+    std::panic::catch_unwind(|| {
+        if msg == WM_NCCREATE {
+            let cs = lparam.0 as *const CREATESTRUCTW;
+            if !cs.is_null() && !(*cs).lpCreateParams.is_null() {
+                let host_ref = &*((*cs).lpCreateParams as *const Rc<RefCell<WebViewHost>>);
+                let raw = Rc::into_raw(Rc::clone(host_ref));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+            }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
-        // Borrow an owned Rc clone for the duration of this message so re-entrant destroy stays safe.
-        Rc::increment_strong_count(ptr);
-        let host_rc = Rc::from_raw(ptr);
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WebViewHost>;
+        if !ptr.is_null() {
+            if msg == WM_NCDESTROY {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Rc::from_raw(ptr));
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
 
-        match msg {
-            WM_SIZE => {
-                host_rc.borrow().sync_controller_bounds();
-                return LRESULT(0);
+            // Borrow an owned Rc clone for the duration of this message so re-entrant destroy stays safe.
+            Rc::increment_strong_count(ptr);
+            let host_rc = Rc::from_raw(ptr);
+
+            match msg {
+                WM_SIZE => {
+                    WebViewHost::sync_controller_bounds(&host_rc);
+                    return LRESULT(0);
+                }
+                WM_APP_IMAGE_READY => {
+                    WebViewHost::drain_completed_images(&host_rc);
+                    return LRESULT(0);
+                }
+                WM_APP_NAVIGATE_LOCAL => {
+                    let target = host_rc.borrow_mut().pending_local_nav.take();
+                    if let Some((path, fragment)) = target {
+                        WebViewHost::open_local_file(&host_rc, path, fragment, true);
+                    }
+                    return LRESULT(0);
+                }
+                WM_APP_NAVIGATE_BACK => {
+                    let prev = host_rc.borrow_mut().history.pop();
+                    if let Some(prev_path) = prev {
+                        WebViewHost::open_local_file(&host_rc, prev_path, None, false);
+                    }
+                    return LRESULT(0);
+                }
+                _ => {}
             }
-            WM_APP_IMAGE_READY => {
-                host_rc.borrow_mut().drain_completed_images();
-                return LRESULT(0);
-            }
-            WM_APP_NAVIGATE_LOCAL => {
-                WebViewHost::handle_local_navigation(&host_rc);
-                return LRESULT(0);
-            }
-            WM_APP_NAVIGATE_BACK => {
-                WebViewHost::handle_navigate_back(&host_rc);
-                return LRESULT(0);
-            }
-            _ => {}
         }
-    }
 
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    })
+    .unwrap_or(LRESULT(0))
 }

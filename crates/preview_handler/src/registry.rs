@@ -1,7 +1,10 @@
+use std::ffi::c_void;
+
 use windows::Win32::Foundation::{E_FAIL, ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+    REG_SZ, RRF_RT_REG_SZ,
 };
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 use windows_core::{Error, HRESULT, PCWSTR};
@@ -61,6 +64,43 @@ fn set_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> windows_co
         let _ = RegCloseKey(hkey);
     }
     check_win32(set_status)
+}
+
+fn read_hkcu_default_sz(subkey: &str) -> Option<String> {
+    let subkey_w = to_wide(subkey);
+    let mut byte_len = 0u32;
+    let probe = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            PCWSTR::null(),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if !probe.is_ok() || byte_len < 2 {
+        return None;
+    }
+
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            PCWSTR::null(),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(&mut byte_len),
+        )
+    };
+    if !status.is_ok() {
+        return None;
+    }
+    let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..nul_pos]))
 }
 
 fn delete_hkcu_tree(subkey: &str) -> windows_core::Result<()> {
@@ -132,12 +172,17 @@ pub fn register_per_user() -> windows_core::Result<()> {
     Ok(())
 }
 
-/// Removes all per-user COM Preview Handler registry entries cleanly.
+/// Removes per-user COM Preview Handler entries owned by MD Previewer.
+/// Preserves `.md` shellex bindings if another handler (e.g. PowerToys) now owns them.
 pub fn unregister_per_user() -> windows_core::Result<()> {
     for ext in EXTENSIONS {
         let shellex_key =
             format!(r"Software\Classes\{ext}\shellex\{PREVIEW_HANDLER_SHELLEX_IID}");
-        let _ = delete_hkcu_tree(&shellex_key);
+        if let Some(current) = read_hkcu_default_sz(&shellex_key) {
+            if current.trim().eq_ignore_ascii_case(CLSID_MD_PREVIEW_HANDLER_STR) {
+                let _ = delete_hkcu_tree(&shellex_key);
+            }
+        }
     }
 
     let _ = delete_hkcu_value(PREVIEW_HANDLERS_KEY, CLSID_MD_PREVIEW_HANDLER_STR);

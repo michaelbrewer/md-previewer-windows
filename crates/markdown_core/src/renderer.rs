@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -268,10 +269,14 @@ fn is_block_scalar_indicator(val: &str) -> bool {
     matches!(val, "|" | ">" | "|-" | ">-" | "|+" | ">+")
 }
 
-fn extract_front_matter(source: &str) -> (Option<Vec<FrontMatterEntry>>, String) {
+fn extract_front_matter(source: &str) -> (Option<Vec<FrontMatterEntry>>, Cow<'_, str>) {
+    if !source.starts_with("---\n") && !source.starts_with("---\r\n") {
+        return (None, Cow::Borrowed(source));
+    }
+
     let normalized = source.replace("\r\n", "\n");
     let Some(rest) = normalized.strip_prefix("---\n") else {
-        return (None, source.to_string());
+        return (None, Cow::Borrowed(source));
     };
 
     // Find the first closing `---` line (allowing trailing spaces/tabs).
@@ -301,7 +306,7 @@ fn extract_front_matter(source: &str) -> (Option<Vec<FrontMatterEntry>>, String)
     }
 
     let (Some(close_start), Some(b_start)) = (close_line_start, body_start) else {
-        return (None, source.to_string());
+        return (None, Cow::Borrowed(source));
     };
 
     let yaml_block = &rest[..close_start];
@@ -314,18 +319,18 @@ fn extract_front_matter(source: &str) -> (Option<Vec<FrontMatterEntry>>, String)
         }
         if raw_line.starts_with(' ') || raw_line.starts_with('\t') || trimmed.starts_with("- ") {
             let Some(last) = pending.last_mut() else {
-                return (None, source.to_string());
+                return (None, Cow::Borrowed(source));
             };
             last.append_continuation(trimmed);
             continue;
         }
         let Some((raw_key, raw_val)) = trimmed.split_once(':') else {
-            return (None, source.to_string());
+            return (None, Cow::Borrowed(source));
         };
         let key = raw_key.trim();
         let val = raw_val.trim();
         if key.is_empty() {
-            return (None, source.to_string());
+            return (None, Cow::Borrowed(source));
         }
         let is_block = is_block_scalar_indicator(val);
         pending.push(PendingFrontMatterEntry {
@@ -343,9 +348,9 @@ fn extract_front_matter(source: &str) -> (Option<Vec<FrontMatterEntry>>, String)
 
     let entries: Vec<FrontMatterEntry> = pending.into_iter().filter_map(|p| p.finalize()).collect();
     if entries.is_empty() {
-        return (None, source.to_string());
+        return (None, Cow::Borrowed(source));
     }
-    (Some(entries), rest[b_start..].to_string())
+    (Some(entries), Cow::Owned(rest[b_start..].to_string()))
 }
 
 fn render_front_matter(entries: &[FrontMatterEntry]) -> String {
@@ -453,7 +458,7 @@ impl<'a> HtmlVisitor<'a> {
                         format!("<ul{cls}>\n{}</ul>\n", self.visit_children(node))
                     }
                     ListType::Ordered => {
-                        let start_attr = if start <= 1 {
+                        let start_attr = if start == 1 {
                             String::new()
                         } else {
                             format!(" start=\"{start}\"")
@@ -825,7 +830,7 @@ fn align_attr(alignment: Option<TableAlignment>) -> &'static str {
 
 /// Strict URL allowlist: permits `#fragment`, `http`, `https`, `mailto`, and relative paths.
 /// Strips ASCII control characters first to defeat entity-encoded scheme bypasses (e.g. `java&#x09;script:`).
-/// Also blocks spoofed `.invalid` virtual hosts so raw Markdown cannot forge internal tokens.
+/// Rejects protocol-relative (`//`, `\\`, `/\`, `\/`) URLs and spoofed `.invalid` virtual hosts.
 pub(crate) fn sanitize_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -836,46 +841,64 @@ pub(crate) fn sanitize_url(raw: &str) -> String {
         .chars()
         .filter(|&ch| (ch as u32) > 0x1F && (ch as u32) != 0x7F)
         .collect();
+    if cleaned.is_empty() {
+        return "#".to_string();
+    }
 
     if cleaned.starts_with('#') {
-        return trimmed.to_string();
+        return cleaned;
+    }
+
+    if cleaned.starts_with("//")
+        || cleaned.starts_with("\\\\")
+        || cleaned.starts_with("/\\")
+        || cleaned.starts_with("\\/")
+    {
+        return "#".to_string();
     }
 
     let delim_idx = cleaned
-        .find(['/', '?', '#'])
+        .find(['/', '\\', '?', '#'])
         .unwrap_or(cleaned.len());
     if let Some(colon_idx) = cleaned[..delim_idx].find(':') {
         let scheme = cleaned[..colon_idx].to_ascii_lowercase();
         if scheme == "mailto" {
-            return trimmed.to_string();
+            return cleaned;
         }
         if scheme == "http" || scheme == "https" {
-            // Prevent Markdown authors from forging internal `*.invalid` preview/link/image URLs.
+            // Prevent Markdown authors from forging internal `*.invalid` preview/link/image URLs
+            // (including backslash tricks such as `https:\\mdlink.invalid/doc/1`).
             if let Some(host) = extract_url_host(&cleaned) {
                 let normalized_host = host.trim_end_matches('.').to_ascii_lowercase();
                 if normalized_host == "invalid" || normalized_host.ends_with(".invalid") {
                     return "#".to_string();
                 }
             }
-            return trimmed.to_string();
+            return cleaned;
         }
         return "#".to_string();
     }
 
-    trimmed.to_string()
+    cleaned
 }
 
 fn extract_url_host(url: &str) -> Option<&str> {
     let (_, after_scheme) = url.split_once(':')?;
-    let after_slashes = after_scheme.strip_prefix("//")?;
+    let after_slashes = after_scheme.trim_start_matches(['/', '\\']);
+    if after_slashes.len() == after_scheme.len() {
+        return None;
+    }
     let authority_end = after_slashes
-        .find(['/', '?', '#'])
+        .find(['/', '\\', '?', '#'])
         .unwrap_or(after_slashes.len());
     let authority = &after_slashes[..authority_end];
     if authority.is_empty() {
         return None;
     }
-    let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
     if let Some(rest) = host_port.strip_prefix('[') {
         rest.split_once(']').map(|(ipv6, _)| ipv6)
     } else {

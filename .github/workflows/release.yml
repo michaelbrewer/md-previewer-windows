@@ -55,10 +55,14 @@ jobs:
           $zipPath = "dist\MDPreviewer-$env:VERSION-x64-portable.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
 
+          $innoDir = "${env:ProgramFiles(x86)}\Inno Setup 6"
+          if (Test-Path $innoDir) {
+            $env:Path = "$innoDir;$env:Path"
+          }
           $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
           if (-not $iscc) {
             choco install innosetup --no-progress -y
-            $env:Path += ";${env:ProgramFiles(x86)}\Inno Setup 6"
+            $env:Path = "$innoDir;$env:Path"
           }
           iscc "/DAppVersion=$env:VERSION" installer\md-previewer.iss
 

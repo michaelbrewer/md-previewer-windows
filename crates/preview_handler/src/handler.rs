@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::MSG;
 use windows_core::{implement, Error, IUnknown, Interface, Ref, BOOL, GUID, PCWSTR};
 
 use crate::webview::WebViewHost;
-use crate::{decrement_object_count, increment_object_count};
+use crate::ObjectGuard;
 
 enum PreviewSource {
     File(PathBuf),
@@ -54,14 +54,15 @@ struct HandlerState {
     IPreviewHandlerVisuals
 )]
 pub struct MarkdownPreviewHandler {
+    _guard: ObjectGuard,
     state: RefCell<HandlerState>,
     webview: Rc<RefCell<WebViewHost>>,
 }
 
 impl MarkdownPreviewHandler {
     pub fn new() -> Self {
-        increment_object_count();
         Self {
+            _guard: ObjectGuard::new(),
             state: RefCell::new(HandlerState {
                 parent_hwnd: None,
                 rect: RECT::default(),
@@ -108,8 +109,7 @@ impl MarkdownPreviewHandler {
 
 impl Drop for MarkdownPreviewHandler {
     fn drop(&mut self) {
-        self.webview.borrow_mut().unload();
-        decrement_object_count();
+        WebViewHost::unload(&self.webview);
     }
 }
 
@@ -173,7 +173,7 @@ impl IPreviewHandler_Impl for MarkdownPreviewHandler_Impl {
             st.parent_hwnd = Some(hwnd);
             st.rect = rect;
         }
-        self.webview.borrow_mut().set_window_bounds(hwnd, rect);
+        WebViewHost::set_window_bounds(&self.webview, hwnd, rect);
         Ok(())
     }
 
@@ -183,7 +183,7 @@ impl IPreviewHandler_Impl for MarkdownPreviewHandler_Impl {
         }
         let rect = unsafe { *prc };
         self.state.borrow_mut().rect = rect;
-        self.webview.borrow_mut().set_rect(rect);
+        WebViewHost::set_rect(&self.webview, rect);
         Ok(())
     }
 
@@ -231,13 +231,13 @@ impl IPreviewHandler_Impl for MarkdownPreviewHandler_Impl {
     }
 
     fn Unload(&self) -> windows_core::Result<()> {
-        self.webview.borrow_mut().unload();
+        WebViewHost::unload(&self.webview);
         self.state.borrow_mut().source = None;
         Ok(())
     }
 
     fn SetFocus(&self) -> windows_core::Result<()> {
-        self.webview.borrow().focus();
+        WebViewHost::focus(&self.webview);
         Ok(())
     }
 
@@ -289,8 +289,8 @@ impl IObjectWithSite_Impl for MarkdownPreviewHandler_Impl {
             return Err(E_POINTER.into());
         }
         unsafe { *ppvsite = std::ptr::null_mut() };
-        let st = self.state.borrow();
-        let Some(ref site) = st.site else {
+        let site = self.state.borrow().site.clone();
+        let Some(site) = site else {
             return Err(E_FAIL.into());
         };
         unsafe { site.query(riid, ppvsite).ok() }

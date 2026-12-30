@@ -10,4 +10,3 @@ repository.workspace = true
 comrak = { version = "1.5", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 percent-encoding = "2.3"
-serde_json = "1.0"

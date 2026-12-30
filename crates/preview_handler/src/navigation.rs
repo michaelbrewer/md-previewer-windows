@@ -114,6 +114,32 @@ pub fn classify_resource_request(uri: &str, current_generation: u64) -> Resource
     ResourceRequest::Block
 }
 
+/// Extracts the normalized authority host from an `http:`/`https:` URL, treating `\` identically
+/// to `/` to defeat Windows/Chromium backslash authority tricks (`https:\\host`, `https://host\path`).
+fn extract_http_host(url: &str) -> Option<&str> {
+    let (_, after_scheme) = url.split_once(':')?;
+    let after_slashes = after_scheme.trim_start_matches(['/', '\\']);
+    if after_slashes.len() == after_scheme.len() {
+        return None;
+    }
+    let authority = after_slashes
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split_once(']').map(|(ipv6, _)| ipv6)
+    } else {
+        Some(host_port.split(':').next().unwrap_or(host_port))
+    }
+}
+
 /// Decides how `NavigationStarting` should handle `uri`.
 pub fn decide_navigation(
     uri: &str,
@@ -123,6 +149,14 @@ pub fn decide_navigation(
     let trimmed = uri.trim();
     if trimmed.eq_ignore_ascii_case("about:blank") {
         return NavigationDecision::Allow;
+    }
+
+    if trimmed.starts_with("//")
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("/\\")
+        || trimmed.starts_with("\\/")
+    {
+        return NavigationDecision::Cancel;
     }
 
     let expected_doc = preview_document_url(current_generation);
@@ -157,24 +191,21 @@ pub fn decide_navigation(
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
-    {
-        // Never shell-open our internal `.invalid` virtual hosts.
-        if let Some(after_scheme) = lower.split_once("://").map(|(_, r)| r) {
-            let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-            let host = authority
-                .rsplit_once('@')
-                .map(|(_, h)| h)
-                .unwrap_or(authority)
-                .split(':')
-                .next()
-                .unwrap_or("")
-                .trim_end_matches('.');
-            if host == "invalid" || host.ends_with(".invalid") {
+    if lower.starts_with("mailto:") {
+        return NavigationDecision::OpenExternal(trimmed.to_string());
+    }
+    if lower.starts_with("http:") || lower.starts_with("https:") {
+        // Require standard `http://` or `https://` and never shell-open `.invalid` virtual hosts.
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return NavigationDecision::Cancel;
+        }
+        if let Some(host) = extract_http_host(&lower) {
+            let normalized = host.trim_end_matches('.');
+            if normalized == "invalid" || normalized.ends_with(".invalid") {
                 return NavigationDecision::Cancel;
             }
+        } else {
+            return NavigationDecision::Cancel;
         }
         return NavigationDecision::OpenExternal(trimmed.to_string());
     }
@@ -277,6 +308,19 @@ mod tests {
         );
         assert_eq!(
             decide_navigation("https://mdpreview.invalid/doc/2", 3, &links),
+            NavigationDecision::Cancel
+        );
+        // Protocol-relative and backslash host spoofing are cancelled.
+        assert_eq!(
+            decide_navigation("//mdlink.invalid/doc/1", 3, &links),
+            NavigationDecision::Cancel
+        );
+        assert_eq!(
+            decide_navigation(r"https://mdlink.invalid\doc/1", 3, &links),
+            NavigationDecision::Cancel
+        );
+        assert_eq!(
+            decide_navigation(r"https:\\mdlink.invalid/doc/1", 3, &links),
             NavigationDecision::Cancel
         );
         assert_eq!(
