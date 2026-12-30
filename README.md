@@ -10,6 +10,10 @@ license: MIT
 
 By default, Windows File Explorer shows Markdown files as unformatted plain text (or refuses to preview them at all). **MD Previewer** is a fast, free, offline Windows 11 COM Preview Handler powered by Rust and Microsoft Edge WebView2 that renders `.md` files as clean GitHub-style documents — complete with Mermaid diagrams, syntax-highlighted code, tables, checklists, local images, clickable relative Markdown links, and automatic Light & Dark Mode.
 
+![MD Previewer for Windows Dark Mode showing front matter, collapsible TOC, local SVG image, GitHub callout, Mermaid diagram, and read-only checklists](docs/screenshots/preview-dark.png)
+
+![MD Previewer for Windows Light Mode showing automatic theme switching and Mermaid re-rendering](docs/screenshots/preview-light.png)
+
 > Looking for macOS? See [md-previewer](https://github.com/michaelbrewer/md-previewer) for the native macOS Quick Look version.
 
 ## Why MD Previewer?
