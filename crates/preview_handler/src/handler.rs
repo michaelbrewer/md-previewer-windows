@@ -109,7 +109,7 @@ impl MarkdownPreviewHandler {
 
 impl Drop for MarkdownPreviewHandler {
     fn drop(&mut self) {
-        WebViewHost::unload(&self.webview);
+        WebViewHost::shutdown(&self.webview);
     }
 }
 

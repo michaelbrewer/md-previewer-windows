@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,14 +26,18 @@ use webview2_com::{
     WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::Win32::Foundation::{
-    E_FAIL, GlobalFree, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    COLORREF, E_FAIL, GlobalFree, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::HBRUSH;
-use windows::Win32::Storage::FileSystem::GetTempPathW;
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, DrawTextW, EndPaint, FillRect, GetSysColor, GetSysColorBrush, InvalidateRect,
+    SetBkMode, SetTextColor, COLOR_WINDOW, COLOR_WINDOWTEXT, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK,
+    HBRUSH, PAINTSTRUCT, TRANSPARENT,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
+use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::Win32::System::Environment::SetCurrentDirectoryW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
@@ -42,10 +47,12 @@ use windows::Win32::UI::Shell::{
     KNOWN_FOLDER_FLAG,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, MoveWindow,
-    PostMessageW, RegisterClassW, SetParent, SetWindowLongPtrW, UnregisterClassW, CREATESTRUCTW,
-    GWLP_USERDATA, SW_SHOWNORMAL, WM_APP, WM_NCCREATE, WM_NCDESTROY, WM_SIZE, WNDCLASSW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetParent, GetWindowLongPtrW,
+    IsWindow, PostMessageW, RegisterClassW, SetParent, SetWindowLongPtrW, SetWindowPos,
+    ShowWindowAsync, UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, HWND_MESSAGE,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, WM_APP, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
 };
 use windows_core::{w, PCWSTR, PWSTR};
 
@@ -53,14 +60,23 @@ use crate::navigation::{
     classify_resource_request, decide_navigation, parse_web_message, preview_document_url,
     scroll_to_fragment_script, NavigationDecision, NavigationHistory, ResourceRequest, WebMessage,
 };
-use crate::{assets_dir, module_handle, ObjectGuard};
+use crate::{assets_dir, dll_path, module_handle, ObjectGuard};
 
 const HOST_WINDOW_CLASS: PCWSTR = w!("MDPreviewerWebView2Host");
+const DISPATCHER_WINDOW_CLASS: PCWSTR = w!("MDPreviewerDispatcher");
 const WM_APP_IMAGE_READY: u32 = WM_APP + 1;
 const WM_APP_NAVIGATE_LOCAL: u32 = WM_APP + 2;
 const WM_APP_NAVIGATE_BACK: u32 = WM_APP + 3;
+const WM_APP_START_PREVIEW: u32 = WM_APP + 4;
+const WM_APP_SYNC_BOUNDS: u32 = WM_APP + 5;
+const WM_APP_TEARDOWN: u32 = WM_APP + 6;
+const WM_APP_DESTROY_DISPATCHER: u32 = WM_APP + 7;
+const WM_APP_FOCUS: u32 = WM_APP + 8;
+
+const MAX_LOG_BYTES: u64 = 16 * 1024;
 
 static HOST_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+static DISPATCHER_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static MERMAID_JS: OnceLock<Option<String>> = OnceLock::new();
 static HLJS_JS: OnceLock<Option<String>> = OnceLock::new();
 
@@ -100,6 +116,11 @@ pub fn unregister_host_window_class(hinst: HMODULE) {
             let _ = UnregisterClassW(HOST_WINDOW_CLASS, Some(hinst.into()));
         }
     }
+    if DISPATCHER_CLASS_REGISTERED.swap(false, Ordering::AcqRel) {
+        unsafe {
+            let _ = UnregisterClassW(DISPATCHER_WINDOW_CLASS, Some(hinst.into()));
+        }
+    }
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -117,17 +138,8 @@ fn cached_vendor_script(
     .as_deref()
 }
 
-/// Resets `prevhost.exe` working directory to `%TEMP%` so Explorer folders are never locked.
-fn reset_cwd_to_temp() {
-    let mut buf = [0u16; 512];
-    let len = unsafe { GetTempPathW(Some(&mut buf)) } as usize;
-    if len > 0 && len < buf.len() {
-        let _ = unsafe { SetCurrentDirectoryW(PCWSTR(buf.as_ptr())) };
-    }
-}
-
-/// Resolves `%USERPROFILE%\AppData\LocalLow\MDPreviewer\WebView2` (Low-IL writable for `prevhost.exe`).
-fn webview2_user_data_folder() -> Option<PathBuf> {
+/// Resolves `%USERPROFILE%\AppData\LocalLow\MDPreviewer` (Low-IL writable for `prevhost.exe`).
+fn local_low_app_dir() -> Option<PathBuf> {
     let base = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppDataLow, KNOWN_FOLDER_FLAG(0), None) }
         .ok()
         .map(|pwstr| {
@@ -140,7 +152,51 @@ fn webview2_user_data_folder() -> Option<PathBuf> {
                 .map(|p| PathBuf::from(p).join("AppData").join("LocalLow"))
         })?;
 
-    let udf = base.join("MDPreviewer").join("WebView2");
+    let dir = base.join("MDPreviewer");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+/// Appends a compact diagnostic line to `OutputDebugStringW` and `LocalLow\MDPreviewer\preview.log`.
+fn log_diag(msg: &str) {
+    let line = format!("[MDPreviewer pid={}] {msg}\r\n", std::process::id());
+    let wide = to_wide(&line);
+    unsafe {
+        OutputDebugStringW(PCWSTR(wide.as_ptr()));
+    }
+    if let Some(dir) = local_low_app_dir() {
+        let path = dir.join("preview.log");
+        let truncate = std::fs::metadata(&path)
+            .map(|m| m.len() > MAX_LOG_BYTES)
+            .unwrap_or(false);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true);
+        if truncate {
+            opts.truncate(true);
+        } else {
+            opts.append(true);
+        }
+        if let Ok(mut file) = opts.open(path) {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+}
+
+/// Resets `prevhost.exe` working directory to a Low-IL / AppContainer-accessible folder
+/// (`LocalLow\MDPreviewer`, falling back to the DLL install directory) so Explorer folders are
+/// never locked and Chromium's sandboxed child processes do not inherit an inaccessible CWD.
+fn reset_cwd_for_webview2() {
+    let target = local_low_app_dir()
+        .or_else(|| dll_path().and_then(|p| p.parent().map(|d| d.to_path_buf())));
+    if let Some(dir) = target {
+        let wide = to_wide(&dir.to_string_lossy());
+        let _ = unsafe { SetCurrentDirectoryW(PCWSTR(wide.as_ptr())) };
+    }
+}
+
+/// Resolves `%USERPROFILE%\AppData\LocalLow\MDPreviewer\WebView2` (Low-IL writable for `prevhost.exe`).
+fn webview2_user_data_folder() -> Option<PathBuf> {
+    let udf = local_low_app_dir()?.join("WebView2");
     let _ = std::fs::create_dir_all(&udf);
     Some(udf)
 }
@@ -268,10 +324,18 @@ pub struct ActiveDocument {
     pub waiting_for_mermaid: bool,
 }
 
-/// Owns the child host HWND, WebView2 environment/controller, script registrations, and navigation state.
-/// Always accessed on the STA UI thread of `prevhost.exe`, and NEVER kept borrowed across Win32/COM calls.
+/// Owns the message-only dispatcher HWND, child host HWND, WebView2 environment/controller,
+/// script registrations, and navigation state.
+///
+/// Always accessed on the STA UI thread of `prevhost.exe`, and NEVER kept borrowed across
+/// Win32/COM calls. All cross-process HWND operations (creating, moving, or destroying the child
+/// window parented to File Explorer) and WebView2 initialization are deferred via `PostMessageW`
+/// to `dispatcher_hwnd` (`HWND_MESSAGE`) so `IPreviewHandler` COM calls return `S_OK` immediately
+/// and cannot deadlock `explorer.exe`.
 pub struct WebViewHost {
     _guard: ObjectGuard,
+    dispatcher_hwnd: Option<HWND>,
+    parent_hwnd: Option<HWND>,
     host_hwnd: Option<HWND>,
     rect: RECT,
     environment: Option<ICoreWebView2Environment>,
@@ -287,12 +351,16 @@ pub struct WebViewHost {
     pending_images: HashMap<u64, PendingImageRequest>,
     image_worker: Option<ImageDecoderWorker>,
     pending_local_nav: Option<(PathBuf, Option<String>)>,
+    pending_teardown: Vec<(Option<ICoreWebView2Controller>, Option<HWND>)>,
+    error_message: Option<String>,
 }
 
 impl WebViewHost {
     pub fn new() -> Rc<RefCell<Self>> {
         Rc::new(RefCell::new(Self {
             _guard: ObjectGuard::new(),
+            dispatcher_hwnd: None,
+            parent_hwnd: None,
             host_hwnd: None,
             rect: RECT::default(),
             environment: None,
@@ -308,6 +376,8 @@ impl WebViewHost {
             pending_images: HashMap::new(),
             image_worker: None,
             pending_local_nav: None,
+            pending_teardown: Vec::new(),
+            error_message: None,
         }))
     }
 
@@ -315,50 +385,106 @@ impl WebViewHost {
         self.host_hwnd
     }
 
-    pub fn set_window_bounds(host_rc: &Rc<RefCell<Self>>, parent: HWND, rect: RECT) {
-        let hwnd = {
-            let mut host = host_rc.borrow_mut();
-            host.rect = rect;
-            host.host_hwnd
-        };
-        if let Some(hwnd) = hwnd {
+    fn ensure_dispatcher_window(host_rc: &Rc<RefCell<Self>>) -> windows_core::Result<HWND> {
+        if let Some(existing) = host_rc.borrow().dispatcher_hwnd {
+            return Ok(existing);
+        }
+
+        let hinst = module_handle();
+        if !DISPATCHER_CLASS_REGISTERED.load(Ordering::Acquire) {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(dispatcher_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: DISPATCHER_WINDOW_CLASS,
+                ..WNDCLASSW::default()
+            };
             unsafe {
-                let _ = SetParent(hwnd, Some(parent));
-                let _ = MoveWindow(
-                    hwnd,
-                    rect.left,
-                    rect.top,
-                    (rect.right - rect.left).max(0),
-                    (rect.bottom - rect.top).max(0),
-                    true,
-                );
+                RegisterClassW(&wc);
             }
-            Self::sync_controller_bounds(host_rc);
+            DISPATCHER_CLASS_REGISTERED.store(true, Ordering::Release);
+        }
+
+        let create_param = (host_rc as *const Rc<RefCell<Self>>) as *const c_void;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                DISPATCHER_WINDOW_CLASS,
+                w!(""),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(hinst.into()),
+                Some(create_param),
+            )
+        }?;
+        if hwnd.0.is_null() {
+            return Err(E_FAIL.into());
+        }
+
+        host_rc.borrow_mut().dispatcher_hwnd = Some(hwnd);
+        Ok(hwnd)
+    }
+
+    fn resolve_bounds(parent: HWND, rect: RECT) -> RECT {
+        if rect.right > rect.left && rect.bottom > rect.top {
+            return rect;
+        }
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(parent, &mut client) }.is_ok()
+            && client.right > client.left
+            && client.bottom > client.top
+        {
+            return client;
+        }
+        RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.left + 1,
+            bottom: rect.top + 1,
+        }
+    }
+
+    pub fn set_window_bounds(host_rc: &Rc<RefCell<Self>>, parent: HWND, rect: RECT) {
+        let disp = {
+            let mut host = host_rc.borrow_mut();
+            host.parent_hwnd = Some(parent);
+            host.rect = rect;
+            host.dispatcher_hwnd
+        };
+        if let Some(disp) = disp {
+            unsafe {
+                let _ = PostMessageW(Some(disp), WM_APP_SYNC_BOUNDS, WPARAM(0), LPARAM(0));
+            }
         }
     }
 
     pub fn set_rect(host_rc: &Rc<RefCell<Self>>, rect: RECT) {
-        let hwnd = {
+        let disp = {
             let mut host = host_rc.borrow_mut();
             host.rect = rect;
-            host.host_hwnd
+            host.dispatcher_hwnd
         };
-        if let Some(hwnd) = hwnd {
+        if let Some(disp) = disp {
             unsafe {
-                let _ = MoveWindow(
-                    hwnd,
-                    rect.left,
-                    rect.top,
-                    (rect.right - rect.left).max(0),
-                    (rect.bottom - rect.top).max(0),
-                    true,
-                );
+                let _ = PostMessageW(Some(disp), WM_APP_SYNC_BOUNDS, WPARAM(0), LPARAM(0));
             }
-            Self::sync_controller_bounds(host_rc);
         }
     }
 
     pub fn focus(host_rc: &Rc<RefCell<Self>>) {
+        let disp = host_rc.borrow().dispatcher_hwnd;
+        if let Some(disp) = disp {
+            unsafe {
+                let _ = PostMessageW(Some(disp), WM_APP_FOCUS, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn apply_focus(host_rc: &Rc<RefCell<Self>>) {
         let (controller, hwnd) = {
             let host = host_rc.borrow();
             (host.controller.clone(), host.host_hwnd)
@@ -370,6 +496,52 @@ impl WebViewHost {
         } else if let Some(hwnd) = hwnd {
             unsafe {
                 let _ = SetFocus(Some(hwnd));
+            }
+        }
+    }
+
+    fn apply_bounds(host_rc: &Rc<RefCell<Self>>) {
+        let (parent, rect, hwnd, controller) = {
+            let host = host_rc.borrow();
+            (
+                host.parent_hwnd,
+                host.rect,
+                host.host_hwnd,
+                host.controller.clone(),
+            )
+        };
+        let (Some(parent), Some(hwnd)) = (parent, hwnd) else {
+            return;
+        };
+        if !unsafe { IsWindow(Some(parent)) }.as_bool() {
+            return;
+        }
+        let resolved = Self::resolve_bounds(parent, rect);
+        let width = (resolved.right - resolved.left).max(1);
+        let height = (resolved.bottom - resolved.top).max(1);
+        unsafe {
+            if GetParent(hwnd).ok() != Some(parent) {
+                let _ = SetParent(hwnd, Some(parent));
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                resolved.left,
+                resolved.top,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+        }
+        if let Some(controller) = controller {
+            let bounds = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            unsafe {
+                let _ = controller.SetBounds(bounds);
             }
         }
     }
@@ -391,14 +563,32 @@ impl WebViewHost {
         }
     }
 
+    fn set_error_message(host_rc: &Rc<RefCell<Self>>, msg: String) {
+        log_diag(&msg);
+        let hwnd = {
+            let mut host = host_rc.borrow_mut();
+            host.error_message = Some(msg);
+            host.host_hwnd
+        };
+        if let Some(hwnd) = hwnd {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+        }
+    }
+
     fn ensure_host_window(
         host_rc: &Rc<RefCell<Self>>,
         parent: HWND,
         rect: RECT,
     ) -> windows_core::Result<HWND> {
         if let Some(existing) = host_rc.borrow().host_hwnd {
-            Self::set_window_bounds(host_rc, parent, rect);
+            Self::apply_bounds(host_rc);
             return Ok(existing);
+        }
+
+        if !unsafe { IsWindow(Some(parent)) }.as_bool() {
+            return Err(E_FAIL.into());
         }
 
         let hinst = module_handle();
@@ -419,17 +609,18 @@ impl WebViewHost {
         // Pass a borrowed pointer to `host_rc`; `WM_NCCREATE` creates the single owned `Rc::into_raw`
         // clone stored in `GWLP_USERDATA` and released exactly once in `WM_NCDESTROY`.
         let create_param = (host_rc as *const Rc<RefCell<Self>>) as *const c_void;
-        let width = (rect.right - rect.left).max(1);
-        let height = (rect.bottom - rect.top).max(1);
+        let resolved = Self::resolve_bounds(parent, rect);
+        let width = (resolved.right - resolved.left).max(1);
+        let height = (resolved.bottom - resolved.top).max(1);
 
         let hwnd = unsafe {
             CreateWindowExW(
-                Default::default(),
+                WS_EX_NOPARENTNOTIFY,
                 HOST_WINDOW_CLASS,
                 w!(""),
-                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
-                rect.left,
-                rect.top,
+                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                resolved.left,
+                resolved.top,
                 width,
                 height,
                 Some(parent),
@@ -445,12 +636,13 @@ impl WebViewHost {
         {
             let mut h = host_rc.borrow_mut();
             h.host_hwnd = Some(hwnd);
-            h.rect = rect;
+            h.rect = resolved;
         }
         Ok(hwnd)
     }
 
-    /// Starts or updates the preview inside `parent` at `rect`.
+    /// Queues a preview inside `parent` at `rect` and returns immediately so Explorer's UI thread
+    /// is never blocked on cross-process window creation or WebView2 startup.
     pub fn show_document(
         host_rc: &Rc<RefCell<Self>>,
         parent: HWND,
@@ -459,22 +651,70 @@ impl WebViewHost {
         current_file: Option<PathBuf>,
         clear_history: bool,
     ) -> windows_core::Result<()> {
-        let host_hwnd = Self::ensure_host_window(host_rc, parent, rect)?;
+        log_diag(&format!(
+            "DoPreview rect=({},{},{},{}) file={}",
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            current_file
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<inline>".to_string())
+        ));
+        let disp = Self::ensure_dispatcher_window(host_rc)?;
         Self::cancel_pending_images(host_rc);
 
-        let (generation, has_webview, initializing) = {
+        {
             let mut host = host_rc.borrow_mut();
+            host.parent_hwnd = Some(parent);
+            host.rect = rect;
+            host.error_message = None;
             if clear_history {
                 host.history.clear();
             }
-            let gen = host.active_generation.fetch_add(1, Ordering::AcqRel) + 1;
+            host.active_generation.fetch_add(1, Ordering::AcqRel);
             host.current_doc = Some(ActiveDocument {
                 rendered,
                 current_file,
                 pending_fragment: None,
                 waiting_for_mermaid: false,
             });
-            (gen, host.webview.is_some(), host.initializing)
+        }
+
+        unsafe {
+            let _ = PostMessageW(Some(disp), WM_APP_START_PREVIEW, WPARAM(0), LPARAM(0));
+        }
+        Ok(())
+    }
+
+    fn start_preview_async(host_rc: &Rc<RefCell<Self>>) {
+        Self::drain_pending_teardown(host_rc);
+
+        let (parent, rect, generation, has_doc, has_webview, initializing) = {
+            let host = host_rc.borrow();
+            (
+                host.parent_hwnd,
+                host.rect,
+                host.active_generation.load(Ordering::Acquire),
+                host.current_doc.is_some(),
+                host.webview.is_some(),
+                host.initializing,
+            )
+        };
+        if !has_doc {
+            return;
+        }
+        let Some(parent) = parent else {
+            return;
+        };
+
+        let host_hwnd = match Self::ensure_host_window(host_rc, parent, rect) {
+            Ok(hwnd) => hwnd,
+            Err(err) => {
+                log_diag(&format!("ensure_host_window failed: {err}"));
+                return;
+            }
         };
 
         if has_webview {
@@ -482,7 +722,6 @@ impl WebViewHost {
         } else if !initializing {
             Self::init_webview2(host_rc, host_hwnd);
         }
-        Ok(())
     }
 
     fn init_webview2(host_rc: &Rc<RefCell<Self>>, host_hwnd: HWND) {
@@ -493,29 +732,26 @@ impl WebViewHost {
             host.active_init_id
         };
 
-        reset_cwd_to_temp();
-        let udf_wide = webview2_user_data_folder().map(|p| to_wide(&p.to_string_lossy()));
+        reset_cwd_for_webview2();
+        let udf_path = webview2_user_data_folder();
+        log_diag(&format!(
+            "init_webview2 id={my_init_id} udf={}",
+            udf_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<none>".to_string())
+        ));
+        let udf_wide = udf_path.map(|p| to_wide(&p.to_string_lossy()));
         let udf_ptr = udf_wide
             .as_ref()
             .map(|w| PCWSTR(w.as_ptr()))
             .unwrap_or(PCWSTR::null());
 
-        // Block all live DNS resolution inside WebView2 so offline previews never leak DNS queries.
-        let browser_args = {
-            let base = r#"--host-resolver-rules="MAP * ~NOTFOUND""#;
-            #[cfg(feature = "test-hooks")]
-            {
-                if std::env::var("MD_PREVIEWER_DISABLE_GPU").as_deref() == Ok("1") {
-                    format!("{base} --disable-gpu")
-                } else {
-                    base.to_string()
-                }
-            }
-            #[cfg(not(feature = "test-hooks"))]
-            {
-                base.to_string()
-            }
-        };
+        // Block live DNS resolution, disable popup windows, and disable GPU compositing so
+        // Low-IL `prevhost.exe` and virtualized GPUs (UTM/RDP/VMs) render reliably without hangs.
+        let browser_args =
+            r#"--host-resolver-rules="MAP * ~NOTFOUND" --block-new-web-contents --disable-gpu"#
+                .to_string();
         let env_opts = CoreWebView2EnvironmentOptions::default();
         unsafe {
             env_opts.set_additional_browser_arguments(browser_args);
@@ -532,12 +768,20 @@ impl WebViewHost {
                     }
                 };
 
-                if result.is_err() {
+                if let Err(err) = result {
                     clear_init_if_current(&host_for_env);
+                    Self::set_error_message(
+                        &host_for_env,
+                        format!("MD Previewer: WebView2 environment failed ({err})."),
+                    );
                     return Ok(());
                 }
                 let Some(env) = env else {
                     clear_init_if_current(&host_for_env);
+                    Self::set_error_message(
+                        &host_for_env,
+                        "MD Previewer: WebView2 environment returned null.".to_string(),
+                    );
                     return Ok(());
                 };
 
@@ -559,10 +803,18 @@ impl WebViewHost {
                                 host.initializing = false;
                             }
                         }
-                        if ctrl_res.is_err() {
+                        if let Err(err) = ctrl_res {
+                            Self::set_error_message(
+                                &host_for_ctrl,
+                                format!("MD Previewer: WebView2 controller failed ({err})."),
+                            );
                             return Ok(());
                         }
                         let Some(controller) = controller else {
+                            Self::set_error_message(
+                                &host_for_ctrl,
+                                "MD Previewer: WebView2 controller returned null.".to_string(),
+                            );
                             return Ok(());
                         };
 
@@ -589,17 +841,25 @@ impl WebViewHost {
                                 let mut host = host_for_ctrl.borrow_mut();
                                 host.controller = Some(controller);
                                 host.webview = Some(webview);
+                                host.error_message = None;
                                 host.active_generation.load(Ordering::Acquire)
                             };
-                            Self::sync_controller_bounds(&host_for_ctrl);
+                            log_diag(&format!("WebView2 ready, navigating gen={gen}"));
+                            Self::apply_bounds(&host_for_ctrl);
                             Self::navigate_current_document(&host_for_ctrl, gen);
                         }
                         Ok(())
                     },
                 ));
 
-                if unsafe { env.CreateCoreWebView2Controller(host_hwnd, &ctrl_handler) }.is_err() {
+                if let Err(err) =
+                    unsafe { env.CreateCoreWebView2Controller(host_hwnd, &ctrl_handler) }
+                {
                     clear_init_if_current(&host_for_env);
+                    Self::set_error_message(
+                        &host_for_env,
+                        format!("MD Previewer: CreateCoreWebView2Controller failed ({err})."),
+                    );
                 }
                 Ok(())
             },
@@ -613,11 +873,16 @@ impl WebViewHost {
                 &env_handler,
             )
         };
-        if create_res.is_err() {
+        if let Err(err) = create_res {
             let mut host = host_rc.borrow_mut();
             if host.active_init_id == my_init_id {
                 host.initializing = false;
             }
+            drop(host);
+            Self::set_error_message(
+                host_rc,
+                format!("MD Previewer: WebView2 Runtime unavailable ({err})."),
+            );
         }
     }
 
@@ -696,16 +961,16 @@ impl WebViewHost {
                     }
                 }
                 ResourceRequest::LocalImage { token } => {
-                    let (asset, host_hwnd) = {
+                    let (asset, target_hwnd) = {
                         let host = host_for_res.borrow();
                         let asset = host
                             .current_doc
                             .as_ref()
                             .and_then(|d| d.rendered.local_images.get(&token))
                             .cloned();
-                        (asset, host.host_hwnd)
+                        (asset, host.dispatcher_hwnd)
                     };
-                    let (Some(asset), Some(host_hwnd)) = (asset, host_hwnd) else {
+                    let (Some(asset), Some(target_hwnd)) = (asset, target_hwnd) else {
                         if let Some(ref env) = env {
                             Self::set_empty_response(env, &args, 404, "Not Found");
                         }
@@ -738,7 +1003,7 @@ impl WebViewHost {
                             request_id,
                             generation: gen,
                             asset,
-                            host_hwnd: host_hwnd.0 as usize,
+                            host_hwnd: target_hwnd.0 as usize,
                         });
                         if res.is_err() {
                             host.pending_images.remove(&request_id);
@@ -796,15 +1061,15 @@ impl WebViewHost {
                     unsafe {
                         let _ = args.SetCancel(true);
                     }
-                    let hwnd = {
+                    let disp = {
                         let mut host = host_for_nav.borrow_mut();
                         host.pending_local_nav = Some((path, fragment));
-                        host.host_hwnd
+                        host.dispatcher_hwnd
                     };
-                    if let Some(hwnd) = hwnd {
+                    if let Some(disp) = disp {
                         unsafe {
                             let _ = PostMessageW(
-                                Some(hwnd),
+                                Some(disp),
                                 WM_APP_NAVIGATE_LOCAL,
                                 WPARAM(0),
                                 LPARAM(0),
@@ -890,17 +1155,20 @@ impl WebViewHost {
 
             match msg {
                 WebMessage::Copy { text } => {
-                    let hwnd = host_for_msg.borrow().host_hwnd;
+                    let hwnd = {
+                        let host = host_for_msg.borrow();
+                        host.host_hwnd.or(host.dispatcher_hwnd)
+                    };
                     if let Some(hwnd) = hwnd {
                         copy_text_to_clipboard(hwnd, &text);
                     }
                 }
                 WebMessage::Back => {
-                    let hwnd = host_for_msg.borrow().host_hwnd;
-                    if let Some(hwnd) = hwnd {
+                    let disp = host_for_msg.borrow().dispatcher_hwnd;
+                    if let Some(disp) = disp {
                         unsafe {
                             let _ =
-                                PostMessageW(Some(hwnd), WM_APP_NAVIGATE_BACK, WPARAM(0), LPARAM(0));
+                                PostMessageW(Some(disp), WM_APP_NAVIGATE_BACK, WPARAM(0), LPARAM(0));
                         }
                     }
                 }
@@ -1219,19 +1487,41 @@ impl WebViewHost {
         }
     }
 
-    /// Cleanly tears down WebView2, pending deferrals, worker channel, and child host HWND.
-    /// Drops the `RefCell` borrow completely before calling `Close()` or `DestroyWindow()`.
+    fn drain_pending_teardown(host_rc: &Rc<RefCell<Self>>) {
+        let items = {
+            let mut host = host_rc.borrow_mut();
+            std::mem::take(&mut host.pending_teardown)
+        };
+        for (controller, hwnd) in items {
+            if let Some(controller) = controller {
+                unsafe {
+                    let _ = controller.Close();
+                }
+            }
+            if let Some(hwnd) = hwnd {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        }
+    }
+
+    /// Non-blocking preview teardown called from `IPreviewHandler::Unload`.
+    /// Immediately cancels active document/deferrals and hides the child HWND, deferring
+    /// `controller.Close()` and `DestroyWindow(host_hwnd)` onto the message-only dispatcher so
+    /// `Unload()` returns `S_OK` to Explorer without cross-process teardown deadlocks.
     pub fn unload(host_rc: &Rc<RefCell<Self>>) {
         #[cfg(feature = "test-hooks")]
         TEST_HOOK_STATE.with(|slot| {
             *slot.borrow_mut() = (None, 0);
         });
-        let (env, pending, controller, hwnd) = {
+        let (env, pending, hwnd_to_hide, disp) = {
             let mut host = host_rc.borrow_mut();
             host.active_generation.fetch_add(1, Ordering::AcqRel);
             host.active_init_id = host.active_init_id.wrapping_add(1);
             host.initializing = false;
             host.pending_local_nav = None;
+            host.error_message = None;
             let pending = std::mem::take(&mut host.pending_images);
             host.image_worker = None;
             host.registered_script_id = None;
@@ -1241,7 +1531,10 @@ impl WebViewHost {
             host.webview = None;
             let env = host.environment.take();
             let hwnd = host.host_hwnd.take();
-            (env, pending, controller, hwnd)
+            if controller.is_some() || hwnd.is_some() {
+                host.pending_teardown.push((controller, hwnd));
+            }
+            (env, pending, hwnd, host.dispatcher_hwnd)
         };
 
         for (_, req) in pending {
@@ -1253,18 +1546,124 @@ impl WebViewHost {
             }
         }
 
-        if let Some(controller) = controller {
+        if let Some(hwnd) = hwnd_to_hide {
             unsafe {
-                let _ = controller.Close();
+                let _ = ShowWindowAsync(hwnd, SW_HIDE);
             }
         }
 
-        if let Some(hwnd) = hwnd {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+        if let Some(disp) = disp {
+            if unsafe { PostMessageW(Some(disp), WM_APP_TEARDOWN, WPARAM(0), LPARAM(0)) }.is_err() {
+                Self::drain_pending_teardown(host_rc);
+            }
+        } else {
+            Self::drain_pending_teardown(host_rc);
+        }
+    }
+
+    /// Final teardown called from `MarkdownPreviewHandler::drop`.
+    /// Unloads any active preview and schedules destruction of `dispatcher_hwnd` (releasing the
+    /// final `Rc<RefCell<WebViewHost>>` and `ObjectGuard` so `DllCanUnloadNow` returns `S_OK`).
+    pub fn shutdown(host_rc: &Rc<RefCell<Self>>) {
+        Self::unload(host_rc);
+        let disp = host_rc.borrow().dispatcher_hwnd;
+        if let Some(disp) = disp {
+            if unsafe {
+                PostMessageW(Some(disp), WM_APP_DESTROY_DISPATCHER, WPARAM(0), LPARAM(0))
+            }
+            .is_err()
+            {
+                Self::drain_pending_teardown(host_rc);
+                host_rc.borrow_mut().dispatcher_hwnd = None;
+                unsafe {
+                    let _ = DestroyWindow(disp);
+                }
             }
         }
     }
+}
+
+unsafe extern "system" fn dispatcher_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    std::panic::catch_unwind(|| {
+        if msg == WM_NCCREATE {
+            let cs = lparam.0 as *const CREATESTRUCTW;
+            if !cs.is_null() && !(*cs).lpCreateParams.is_null() {
+                let host_ref = &*((*cs).lpCreateParams as *const Rc<RefCell<WebViewHost>>);
+                let raw = Rc::into_raw(Rc::clone(host_ref));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WebViewHost>;
+        if !ptr.is_null() {
+            if msg == WM_NCDESTROY {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                    if host.dispatcher_hwnd == Some(hwnd) {
+                        host.dispatcher_hwnd = None;
+                    }
+                }
+                drop(Rc::from_raw(ptr));
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+
+            Rc::increment_strong_count(ptr);
+            let host_rc = Rc::from_raw(ptr);
+
+            match msg {
+                WM_APP_START_PREVIEW => {
+                    WebViewHost::start_preview_async(&host_rc);
+                    return LRESULT(0);
+                }
+                WM_APP_SYNC_BOUNDS => {
+                    WebViewHost::apply_bounds(&host_rc);
+                    return LRESULT(0);
+                }
+                WM_APP_TEARDOWN => {
+                    WebViewHost::drain_pending_teardown(&host_rc);
+                    return LRESULT(0);
+                }
+                WM_APP_DESTROY_DISPATCHER => {
+                    WebViewHost::drain_pending_teardown(&host_rc);
+                    host_rc.borrow_mut().dispatcher_hwnd = None;
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
+                WM_APP_FOCUS => {
+                    WebViewHost::apply_focus(&host_rc);
+                    return LRESULT(0);
+                }
+                WM_APP_IMAGE_READY => {
+                    WebViewHost::drain_completed_images(&host_rc);
+                    return LRESULT(0);
+                }
+                WM_APP_NAVIGATE_LOCAL => {
+                    let target = host_rc.borrow_mut().pending_local_nav.take();
+                    if let Some((path, fragment)) = target {
+                        WebViewHost::open_local_file(&host_rc, path, fragment, true);
+                    }
+                    return LRESULT(0);
+                }
+                WM_APP_NAVIGATE_BACK => {
+                    let prev = host_rc.borrow_mut().history.pop();
+                    if let Some(prev_path) = prev {
+                        WebViewHost::open_local_file(&host_rc, prev_path, None, false);
+                    }
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        }
+
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    })
+    .unwrap_or(LRESULT(0))
 }
 
 unsafe extern "system" fn host_wnd_proc(
@@ -1288,6 +1687,11 @@ unsafe extern "system" fn host_wnd_proc(
         if !ptr.is_null() {
             if msg == WM_NCDESTROY {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                    if host.host_hwnd == Some(hwnd) {
+                        host.host_hwnd = None;
+                    }
+                }
                 drop(Rc::from_raw(ptr));
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
@@ -1301,21 +1705,37 @@ unsafe extern "system" fn host_wnd_proc(
                     WebViewHost::sync_controller_bounds(&host_rc);
                     return LRESULT(0);
                 }
-                WM_APP_IMAGE_READY => {
-                    WebViewHost::drain_completed_images(&host_rc);
-                    return LRESULT(0);
-                }
-                WM_APP_NAVIGATE_LOCAL => {
-                    let target = host_rc.borrow_mut().pending_local_nav.take();
-                    if let Some((path, fragment)) = target {
-                        WebViewHost::open_local_file(&host_rc, path, fragment, true);
-                    }
-                    return LRESULT(0);
-                }
-                WM_APP_NAVIGATE_BACK => {
-                    let prev = host_rc.borrow_mut().history.pop();
-                    if let Some(prev_path) = prev {
-                        WebViewHost::open_local_file(&host_rc, prev_path, None, false);
+                WM_PAINT => {
+                    let err_text = host_rc
+                        .try_borrow()
+                        .ok()
+                        .and_then(|h| h.error_message.clone());
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    if !hdc.is_invalid() {
+                        let mut rc = RECT::default();
+                        if GetClientRect(hwnd, &mut rc).is_ok() {
+                            let bg = GetSysColorBrush(COLOR_WINDOW);
+                            FillRect(hdc, &rc, bg);
+                            if let Some(msg) = err_text {
+                                SetBkMode(hdc, TRANSPARENT);
+                                SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
+                                let mut text_rc = RECT {
+                                    left: rc.left + 16,
+                                    top: rc.top + 16,
+                                    right: (rc.right - 16).max(rc.left + 16),
+                                    bottom: (rc.bottom - 16).max(rc.top + 16),
+                                };
+                                let mut utf16: Vec<u16> = msg.encode_utf16().collect();
+                                DrawTextW(
+                                    hdc,
+                                    &mut utf16,
+                                    &mut text_rc,
+                                    DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+                                );
+                            }
+                        }
+                        let _ = EndPaint(hwnd, &ps);
                     }
                     return LRESULT(0);
                 }
