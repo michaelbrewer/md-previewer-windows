@@ -451,8 +451,8 @@ regsvr32 md_previewer_handler.dll
             .map_err(|e| format!("waiting for WebView2 + mdReady: {e}"))?;
 
             let mut wv_raw: *mut c_void = std::ptr::null_mut();
-            let mut ready_gen = 0u64;
-            unsafe { get_test_state(&mut wv_raw, &mut ready_gen) }
+            let mut first_gen = 0u64;
+            unsafe { get_test_state(&mut wv_raw, &mut first_gen) }
                 .ok()
                 .map_err(|e| format!("MdPreviewerTestGetState failed: {e}"))?;
             if wv_raw.is_null() {
@@ -530,18 +530,51 @@ regsvr32 md_previewer_handler.dll
             pump_for(Duration::from_millis(600));
             capture_png(&webview, &out_dir.join("preview-light.png"))?;
 
-            // 8. Clean COM teardown.
+            // 8. Exercise handler reuse on the same COM instance (Unload -> re-Initialize -> SetWindow -> DoPreview).
             drop(profile);
             drop(webview13);
             drop(webview);
-            unsafe { preview.Unload() }.map_err(|e| format!("Unload failed: {e}"))?;
+            unsafe { preview.Unload() }
+                .map_err(|e| format!("Unload (before reuse) failed: {e}"))?;
+            pump_for(Duration::from_millis(150));
+
+            unsafe { init_file.Initialize(PCWSTR(sample_w.as_ptr()), STGM_READ.0) }
+                .map_err(|e| format!("reuse IInitializeWithFile::Initialize failed: {e}"))?;
+            unsafe { preview.SetWindow(host_hwnd, &rc) }
+                .map_err(|e| format!("reuse SetWindow failed: {e}"))?;
+            unsafe { preview.DoPreview() }.map_err(|e| format!("reuse DoPreview failed: {e}"))?;
+
+            let mut reuse_gen = 0u64;
+            pump_until(Duration::from_secs(30), || {
+                let mut gen = 0u64;
+                let _ = unsafe { get_test_state(std::ptr::null_mut(), &mut gen) };
+                if gen > first_gen {
+                    reuse_gen = gen;
+                    true
+                } else {
+                    false
+                }
+            })
+            .map_err(|e| {
+                format!("waiting for reused handler WebView2 + mdReady (first_gen={first_gen}): {e}")
+            })?;
+            println!("Reuse Unload -> DoPreview succeeded (gen {first_gen} -> {reuse_gen})");
+
+            // 9. Clean COM teardown and assert DllCanUnloadNow() == S_OK.
+            unsafe { preview.Unload() }.map_err(|e| format!("final Unload failed: {e}"))?;
             drop(init_file);
             drop(preview);
             drop(factory);
             pump_for(Duration::from_millis(250));
+            let _ = pump_until(Duration::from_secs(5), || unsafe { can_unload() } == S_OK);
 
             let unload_hr = unsafe { can_unload() };
             println!("DllCanUnloadNow after teardown: {unload_hr:?} (S_OK = {S_OK:?})");
+            if unload_hr != S_OK {
+                return Err(format!(
+                    "DllCanUnloadNow returned {unload_hr:?}, expected {S_OK:?}"
+                ));
+            }
             Ok(())
         })();
 

@@ -17,7 +17,7 @@ required-features = ["test-hooks"]
 
 [features]
 default = []
-# Enables `MdPreviewerTestGetState` and `MD_PREVIEWER_DISABLE_GPU` for `preview_smoke` CI harness.
+# Enables `MdPreviewerTestGetState` for the `preview_smoke` CI harness.
 # Never enabled in production release DLL builds.
 test-hooks = []
 

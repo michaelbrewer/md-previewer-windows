@@ -89,8 +89,6 @@ jobs:
 
       - name: Build and run live WebView2 COM smoke test + Light/Dark screenshots
         shell: pwsh
-        env:
-          MD_PREVIEWER_DISABLE_GPU: "1"
         run: |
           cargo build --features test-hooks -p md_previewer_handler --target ${{ matrix.target }}
           $smokeDir = "target\${{ matrix.target }}\debug"

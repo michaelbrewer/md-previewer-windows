@@ -1,7 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,10 +48,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetParent, GetWindowLongPtrW,
     IsWindow, PostMessageW, RegisterClassW, SetParent, SetWindowLongPtrW, SetWindowPos,
-    ShowWindowAsync, UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, HWND_MESSAGE,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, WM_APP, WM_NCCREATE,
-    WM_NCDESTROY, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
+    ShowWindowAsync, UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, HWND_MESSAGE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, WM_APP, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE,
+    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
 };
 use windows_core::{w, PCWSTR, PWSTR};
 
@@ -72,8 +70,6 @@ const WM_APP_SYNC_BOUNDS: u32 = WM_APP + 5;
 const WM_APP_TEARDOWN: u32 = WM_APP + 6;
 const WM_APP_DESTROY_DISPATCHER: u32 = WM_APP + 7;
 const WM_APP_FOCUS: u32 = WM_APP + 8;
-
-const MAX_LOG_BYTES: u64 = 16 * 1024;
 
 static HOST_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static DISPATCHER_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -157,28 +153,13 @@ fn local_low_app_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Appends a compact diagnostic line to `OutputDebugStringW` and `LocalLow\MDPreviewer\preview.log`.
-fn log_diag(msg: &str) {
+/// Writes a WebView2/host failure diagnostic strictly to the Windows debugger output (`OutputDebugStringW`).
+/// Never writes files to disk and never logs user file paths.
+fn debug_log(msg: &str) {
     let line = format!("[MDPreviewer pid={}] {msg}\r\n", std::process::id());
     let wide = to_wide(&line);
     unsafe {
         OutputDebugStringW(PCWSTR(wide.as_ptr()));
-    }
-    if let Some(dir) = local_low_app_dir() {
-        let path = dir.join("preview.log");
-        let truncate = std::fs::metadata(&path)
-            .map(|m| m.len() > MAX_LOG_BYTES)
-            .unwrap_or(false);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true);
-        if truncate {
-            opts.truncate(true);
-        } else {
-            opts.append(true);
-        }
-        if let Ok(mut file) = opts.open(path) {
-            let _ = file.write_all(line.as_bytes());
-        }
     }
 }
 
@@ -530,7 +511,7 @@ impl WebViewHost {
                 resolved.top,
                 width,
                 height,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
         if let Some(controller) = controller {
@@ -564,7 +545,7 @@ impl WebViewHost {
     }
 
     fn set_error_message(host_rc: &Rc<RefCell<Self>>, msg: String) {
-        log_diag(&msg);
+        debug_log(&msg);
         let hwnd = {
             let mut host = host_rc.borrow_mut();
             host.error_message = Some(msg);
@@ -651,17 +632,6 @@ impl WebViewHost {
         current_file: Option<PathBuf>,
         clear_history: bool,
     ) -> windows_core::Result<()> {
-        log_diag(&format!(
-            "DoPreview rect=({},{},{},{}) file={}",
-            rect.left,
-            rect.top,
-            rect.right,
-            rect.bottom,
-            current_file
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "<inline>".to_string())
-        ));
         let disp = Self::ensure_dispatcher_window(host_rc)?;
         Self::cancel_pending_images(host_rc);
 
@@ -712,7 +682,7 @@ impl WebViewHost {
         let host_hwnd = match Self::ensure_host_window(host_rc, parent, rect) {
             Ok(hwnd) => hwnd,
             Err(err) => {
-                log_diag(&format!("ensure_host_window failed: {err}"));
+                debug_log(&format!("ensure_host_window failed: {err}"));
                 return;
             }
         };
@@ -733,25 +703,15 @@ impl WebViewHost {
         };
 
         reset_cwd_for_webview2();
-        let udf_path = webview2_user_data_folder();
-        log_diag(&format!(
-            "init_webview2 id={my_init_id} udf={}",
-            udf_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "<none>".to_string())
-        ));
-        let udf_wide = udf_path.map(|p| to_wide(&p.to_string_lossy()));
+        let udf_wide = webview2_user_data_folder().map(|p| to_wide(&p.to_string_lossy()));
         let udf_ptr = udf_wide
             .as_ref()
             .map(|w| PCWSTR(w.as_ptr()))
             .unwrap_or(PCWSTR::null());
 
-        // Block live DNS resolution, disable popup windows, and disable GPU compositing so
-        // Low-IL `prevhost.exe` and virtualized GPUs (UTM/RDP/VMs) render reliably without hangs.
-        let browser_args =
-            r#"--host-resolver-rules="MAP * ~NOTFOUND" --block-new-web-contents --disable-gpu"#
-                .to_string();
+        // Block live DNS resolution and disable GPU compositing.
+        // shortcut: disables WebView2 GPU compositing so Low-IL prevhost.exe and virtual GPUs (UTM/RDP) never blank or stall; revisit if native HiDPI scrolling feels slow.
+        let browser_args = r#"--host-resolver-rules="MAP * ~NOTFOUND" --disable-gpu"#.to_string();
         let env_opts = CoreWebView2EnvironmentOptions::default();
         unsafe {
             env_opts.set_additional_browser_arguments(browser_args);
@@ -761,15 +721,17 @@ impl WebViewHost {
         let host_for_env = Rc::clone(host_rc);
         let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
             move |result, env| {
-                let clear_init_if_current = |host_ref: &Rc<RefCell<Self>>| {
-                    let mut host = host_ref.borrow_mut();
-                    if host.active_init_id == my_init_id {
-                        host.initializing = false;
-                    }
+                // Ignore cancelled or superseded init callbacks without touching the new host state.
+                let is_current = {
+                    let host = host_for_env.borrow();
+                    host.active_init_id == my_init_id && host.host_hwnd == Some(host_hwnd)
                 };
+                if !is_current {
+                    return Ok(());
+                }
 
                 if let Err(err) = result {
-                    clear_init_if_current(&host_for_env);
+                    host_for_env.borrow_mut().initializing = false;
                     Self::set_error_message(
                         &host_for_env,
                         format!("MD Previewer: WebView2 environment failed ({err})."),
@@ -777,7 +739,7 @@ impl WebViewHost {
                     return Ok(());
                 }
                 let Some(env) = env else {
-                    clear_init_if_current(&host_for_env);
+                    host_for_env.borrow_mut().initializing = false;
                     Self::set_error_message(
                         &host_for_env,
                         "MD Previewer: WebView2 environment returned null.".to_string(),
@@ -785,24 +747,32 @@ impl WebViewHost {
                     return Ok(());
                 };
 
-                // Abort cleanly if Unload() or a newer init superseded this attempt.
-                {
-                    let mut host = host_for_env.borrow_mut();
-                    if host.host_hwnd != Some(host_hwnd) || host.active_init_id != my_init_id {
-                        return Ok(());
-                    }
-                    host.environment = Some(env.clone());
-                }
+                host_for_env.borrow_mut().environment = Some(env.clone());
 
                 let host_for_ctrl = Rc::clone(&host_for_env);
+                let env_for_ctrl = env.clone();
                 let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                     move |ctrl_res, controller| {
-                        {
+                        let is_current = {
                             let mut host = host_for_ctrl.borrow_mut();
-                            if host.active_init_id == my_init_id {
+                            if host.active_init_id != my_init_id
+                                || host.host_hwnd != Some(host_hwnd)
+                            {
+                                false
+                            } else {
                                 host.initializing = false;
+                                true
                             }
+                        };
+                        if !is_current {
+                            if let Some(controller) = controller {
+                                unsafe {
+                                    let _ = controller.Close();
+                                }
+                            }
+                            return Ok(());
                         }
+
                         if let Err(err) = ctrl_res {
                             Self::set_error_message(
                                 &host_for_ctrl,
@@ -818,35 +788,44 @@ impl WebViewHost {
                             return Ok(());
                         };
 
-                        let still_alive = {
-                            let host = host_for_ctrl.borrow();
-                            host.host_hwnd == Some(host_hwnd)
-                                && host.active_init_id == my_init_id
-                                && host.current_doc.is_some()
-                        };
-                        if !still_alive {
+                        if host_for_ctrl.borrow().current_doc.is_none() {
                             unsafe {
                                 let _ = controller.Close();
                             }
                             return Ok(());
                         }
 
-                        if let Ok(webview) = unsafe { controller.CoreWebView2() } {
-                            Self::configure_webview(&host_for_ctrl, &controller, &webview);
-                            #[cfg(feature = "test-hooks")]
-                            TEST_HOOK_STATE.with(|slot| {
-                                slot.borrow_mut().0 = Some(webview.clone());
-                            });
-                            let gen = {
-                                let mut host = host_for_ctrl.borrow_mut();
-                                host.controller = Some(controller);
-                                host.webview = Some(webview);
-                                host.error_message = None;
-                                host.active_generation.load(Ordering::Acquire)
-                            };
-                            log_diag(&format!("WebView2 ready, navigating gen={gen}"));
-                            Self::apply_bounds(&host_for_ctrl);
-                            Self::navigate_current_document(&host_for_ctrl, gen);
+                        match unsafe { controller.CoreWebView2() } {
+                            Ok(webview) => {
+                                Self::configure_webview(
+                                    &host_for_ctrl,
+                                    &env_for_ctrl,
+                                    &controller,
+                                    &webview,
+                                );
+                                #[cfg(feature = "test-hooks")]
+                                TEST_HOOK_STATE.with(|slot| {
+                                    slot.borrow_mut().0 = Some(webview.clone());
+                                });
+                                let gen = {
+                                    let mut host = host_for_ctrl.borrow_mut();
+                                    host.controller = Some(controller);
+                                    host.webview = Some(webview);
+                                    host.error_message = None;
+                                    host.active_generation.load(Ordering::Acquire)
+                                };
+                                Self::apply_bounds(&host_for_ctrl);
+                                Self::navigate_current_document(&host_for_ctrl, gen);
+                            }
+                            Err(err) => {
+                                unsafe {
+                                    let _ = controller.Close();
+                                }
+                                Self::set_error_message(
+                                    &host_for_ctrl,
+                                    format!("MD Previewer: CoreWebView2 failed ({err})."),
+                                );
+                            }
                         }
                         Ok(())
                     },
@@ -855,11 +834,21 @@ impl WebViewHost {
                 if let Err(err) =
                     unsafe { env.CreateCoreWebView2Controller(host_hwnd, &ctrl_handler) }
                 {
-                    clear_init_if_current(&host_for_env);
-                    Self::set_error_message(
-                        &host_for_env,
-                        format!("MD Previewer: CreateCoreWebView2Controller failed ({err})."),
-                    );
+                    let still_current = {
+                        let mut host = host_for_env.borrow_mut();
+                        if host.active_init_id == my_init_id && host.host_hwnd == Some(host_hwnd) {
+                            host.initializing = false;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if still_current {
+                        Self::set_error_message(
+                            &host_for_env,
+                            format!("MD Previewer: CreateCoreWebView2Controller failed ({err})."),
+                        );
+                    }
                 }
                 Ok(())
             },
@@ -874,20 +863,31 @@ impl WebViewHost {
             )
         };
         if let Err(err) = create_res {
-            let mut host = host_rc.borrow_mut();
-            if host.active_init_id == my_init_id {
-                host.initializing = false;
+            let still_current = {
+                let mut host = host_rc.borrow_mut();
+                if host.active_init_id == my_init_id && host.host_hwnd == Some(host_hwnd) {
+                    host.initializing = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if still_current {
+                Self::set_error_message(
+                    host_rc,
+                    format!("MD Previewer: WebView2 Runtime unavailable ({err})."),
+                );
             }
-            drop(host);
-            Self::set_error_message(
-                host_rc,
-                format!("MD Previewer: WebView2 Runtime unavailable ({err})."),
-            );
         }
+    }
+
+    fn is_active_webview(host: &WebViewHost, sender: &Option<ICoreWebView2>) -> bool {
+        host.webview.is_some() && host.webview.as_ref() == sender.as_ref()
     }
 
     fn configure_webview(
         host_rc: &Rc<RefCell<Self>>,
+        env: &ICoreWebView2Environment,
         controller: &ICoreWebView2Controller,
         webview: &ICoreWebView2,
     ) {
@@ -912,24 +912,24 @@ impl WebViewHost {
 
         // 1. WebResourceRequested: serve in-memory HTML and pre-validated local images; block all else.
         let host_for_res = Rc::clone(host_rc);
-        let res_handler = WebResourceRequestedEventHandler::create(Box::new(move |_wv, args| {
+        let env_for_res = env.clone();
+        let res_handler = WebResourceRequestedEventHandler::create(Box::new(move |wv, args| {
             let Some(args) = args else {
                 return Ok(());
             };
-            let env = host_for_res.borrow().environment.clone();
+            if !Self::is_active_webview(&host_for_res.borrow(), &wv) {
+                Self::set_empty_response(&env_for_res, &args, 403, "Forbidden");
+                return Ok(());
+            }
 
             let uri = unsafe {
                 let Ok(req) = args.Request() else {
-                    if let Some(ref env) = env {
-                        Self::set_empty_response(env, &args, 403, "Forbidden");
-                    }
+                    Self::set_empty_response(&env_for_res, &args, 403, "Forbidden");
                     return Ok(());
                 };
                 let mut pwstr = PWSTR::null();
                 if req.Uri(&mut pwstr).is_err() {
-                    if let Some(ref env) = env {
-                        Self::set_empty_response(env, &args, 403, "Forbidden");
-                    }
+                    Self::set_empty_response(&env_for_res, &args, 403, "Forbidden");
                     return Ok(());
                 }
                 take_pwstr(pwstr)
@@ -945,19 +945,17 @@ impl WebViewHost {
                             .as_ref()
                             .map(|d| d.rendered.html.as_bytes().to_vec())
                     };
-                    if let Some(ref env) = env {
-                        if let Some(bytes) = html_bytes {
-                            Self::set_bytes_response(
-                                env,
-                                &args,
-                                200,
-                                "OK",
-                                "text/html; charset=utf-8",
-                                &bytes,
-                            );
-                        } else {
-                            Self::set_empty_response(env, &args, 404, "Not Found");
-                        }
+                    if let Some(bytes) = html_bytes {
+                        Self::set_bytes_response(
+                            &env_for_res,
+                            &args,
+                            200,
+                            "OK",
+                            "text/html; charset=utf-8",
+                            &bytes,
+                        );
+                    } else {
+                        Self::set_empty_response(&env_for_res, &args, 404, "Not Found");
                     }
                 }
                 ResourceRequest::LocalImage { token } => {
@@ -971,15 +969,11 @@ impl WebViewHost {
                         (asset, host.dispatcher_hwnd)
                     };
                     let (Some(asset), Some(target_hwnd)) = (asset, target_hwnd) else {
-                        if let Some(ref env) = env {
-                            Self::set_empty_response(env, &args, 404, "Not Found");
-                        }
+                        Self::set_empty_response(&env_for_res, &args, 404, "Not Found");
                         return Ok(());
                     };
                     let Ok(deferral) = (unsafe { args.GetDeferral() }) else {
-                        if let Some(ref env) = env {
-                            Self::set_empty_response(env, &args, 500, "Internal Error");
-                        }
+                        Self::set_empty_response(&env_for_res, &args, 500, "Internal Error");
                         return Ok(());
                     };
 
@@ -1012,18 +1006,14 @@ impl WebViewHost {
                     };
 
                     if send_result.is_err() {
-                        if let Some(ref env) = env {
-                            Self::set_empty_response(env, &args, 404, "Not Found");
-                        }
+                        Self::set_empty_response(&env_for_res, &args, 404, "Not Found");
                         unsafe {
                             let _ = deferral.Complete();
                         }
                     }
                 }
                 ResourceRequest::Block => {
-                    if let Some(ref env) = env {
-                        Self::set_empty_response(env, &args, 403, "Forbidden");
-                    }
+                    Self::set_empty_response(&env_for_res, &args, 403, "Forbidden");
                 }
             }
             Ok(())
@@ -1031,10 +1021,17 @@ impl WebViewHost {
 
         // 2. NavigationStarting: allow current virtual doc & #fragments, route mdlink, shell-open external.
         let host_for_nav = Rc::clone(host_rc);
-        let nav_handler = NavigationStartingEventHandler::create(Box::new(move |_wv, args| {
+        let nav_handler = NavigationStartingEventHandler::create(Box::new(move |wv, args| {
             let Some(args) = args else {
                 return Ok(());
             };
+            if !Self::is_active_webview(&host_for_nav.borrow(), &wv) {
+                unsafe {
+                    let _ = args.SetCancel(true);
+                }
+                return Ok(());
+            }
+
             let uri = unsafe {
                 let mut pwstr = PWSTR::null();
                 if args.Uri(&mut pwstr).is_err() {
@@ -1114,9 +1111,12 @@ impl WebViewHost {
 
         // 4. NavigationCompleted: scroll to pending fragment when Mermaid is not delaying layout.
         let host_for_done = Rc::clone(host_rc);
-        let done_handler = NavigationCompletedEventHandler::create(Box::new(move |_wv, _args| {
+        let done_handler = NavigationCompletedEventHandler::create(Box::new(move |wv, _args| {
             let (webview, script) = {
                 let mut host = host_for_done.borrow_mut();
+                if !Self::is_active_webview(&host, &wv) {
+                    return Ok(());
+                }
                 let Some(ref mut doc) = host.current_doc else {
                     return Ok(());
                 };
@@ -1138,10 +1138,14 @@ impl WebViewHost {
 
         // 5. WebMessageReceived: handle mdCopy, mdBack, and generation-checked mdReady.
         let host_for_msg = Rc::clone(host_rc);
-        let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |_wv, args| {
+        let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |wv, args| {
             let Some(args) = args else {
                 return Ok(());
             };
+            if !Self::is_active_webview(&host_for_msg.borrow(), &wv) {
+                return Ok(());
+            }
+
             let json = unsafe {
                 let mut pwstr = PWSTR::null();
                 if args.WebMessageAsJson(&mut pwstr).is_err() {
@@ -1175,6 +1179,9 @@ impl WebViewHost {
                 WebMessage::Ready { generation } => {
                     let (webview, script) = {
                         let mut host = host_for_msg.borrow_mut();
+                        if !Self::is_active_webview(&host, &wv) {
+                            return Ok(());
+                        }
                         let active = host.active_generation.load(Ordering::Acquire);
                         if generation != active.to_string() {
                             return Ok(());
@@ -1583,6 +1590,15 @@ impl WebViewHost {
     }
 }
 
+unsafe fn attach_host_userdata(hwnd: HWND, lparam: LPARAM) {
+    let cs = lparam.0 as *const CREATESTRUCTW;
+    if !cs.is_null() && !(*cs).lpCreateParams.is_null() {
+        let host_ref = &*((*cs).lpCreateParams as *const Rc<RefCell<WebViewHost>>);
+        let raw = Rc::into_raw(Rc::clone(host_ref));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+    }
+}
+
 unsafe extern "system" fn dispatcher_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1591,12 +1607,7 @@ unsafe extern "system" fn dispatcher_wnd_proc(
 ) -> LRESULT {
     std::panic::catch_unwind(|| {
         if msg == WM_NCCREATE {
-            let cs = lparam.0 as *const CREATESTRUCTW;
-            if !cs.is_null() && !(*cs).lpCreateParams.is_null() {
-                let host_ref = &*((*cs).lpCreateParams as *const Rc<RefCell<WebViewHost>>);
-                let raw = Rc::into_raw(Rc::clone(host_ref));
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
-            }
+            attach_host_userdata(hwnd, lparam);
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
@@ -1674,12 +1685,7 @@ unsafe extern "system" fn host_wnd_proc(
 ) -> LRESULT {
     std::panic::catch_unwind(|| {
         if msg == WM_NCCREATE {
-            let cs = lparam.0 as *const CREATESTRUCTW;
-            if !cs.is_null() && !(*cs).lpCreateParams.is_null() {
-                let host_ref = &*((*cs).lpCreateParams as *const Rc<RefCell<WebViewHost>>);
-                let raw = Rc::into_raw(Rc::clone(host_ref));
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
-            }
+            attach_host_userdata(hwnd, lparam);
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
@@ -1687,10 +1693,28 @@ unsafe extern "system" fn host_wnd_proc(
         if !ptr.is_null() {
             if msg == WM_NCDESTROY {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                let disp_to_teardown = if let Ok(mut host) = (*ptr).try_borrow_mut() {
                     if host.host_hwnd == Some(hwnd) {
                         host.host_hwnd = None;
+                        host.webview = None;
+                        host.environment = None;
+                        host.registered_script_id = None;
+                        host.initializing = false;
+                        host.active_init_id = host.active_init_id.wrapping_add(1);
+                        if let Some(controller) = host.controller.take() {
+                            host.pending_teardown.push((Some(controller), None));
+                            host.dispatcher_hwnd
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(disp) = disp_to_teardown {
+                    let _ = PostMessageW(Some(disp), WM_APP_TEARDOWN, WPARAM(0), LPARAM(0));
                 }
                 drop(Rc::from_raw(ptr));
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
