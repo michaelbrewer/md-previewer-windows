@@ -70,10 +70,15 @@ jobs:
             throw "Production release DLL must not export test-hooks symbol MdPreviewerTestGetState"
           }
 
-      - name: Verify per-user regsvr32 register and unregister
+      - name: Verify per-user regsvr32 and real prevhost.exe surrogate preview
         shell: pwsh
         run: |
-          $dll = (Resolve-Path "target\${{ matrix.target }}\release\md_previewer_handler.dll").Path
+          cargo build --features test-hooks --bin preview_smoke -p md_previewer_handler --target ${{ matrix.target }}
+          $relDir = (Resolve-Path "target\${{ matrix.target }}\release").Path
+          $dll = Join-Path $relDir "md_previewer_handler.dll"
+          New-Item -ItemType Directory -Force -Path "$relDir\assets" | Out-Null
+          Copy-Item "assets\mermaid.min.js", "assets\highlight.min.js" "$relDir\assets\" -Force
+
           $clsidKey = "HKCU:\Software\Classes\CLSID\{E8B7A4F1-6C3D-4A92-9F5E-2B8C1D4E7A30}"
           $mdKey = "HKCU:\Software\Classes\.md\shellex\{8895b1c6-b41f-4c1c-a562-0d564250836f}"
 
@@ -82,8 +87,13 @@ jobs:
           if (-not (Test-Path $clsidKey)) { throw "CLSID key not created after regsvr32" }
           if (-not (Test-Path $mdKey)) { throw ".md shellex key not created after regsvr32" }
 
-          $unreg = Start-Process regsvr32.exe -ArgumentList "/u", "/s", "`"$dll`"" -Wait -PassThru
-          if ($unreg.ExitCode -ne 0) { throw "regsvr32 /u /s failed with exit code $($unreg.ExitCode)" }
+          try {
+            & "target\${{ matrix.target }}\debug\preview_smoke.exe" --surrogate
+            if ($LASTEXITCODE -ne 0) { throw "preview_smoke --surrogate failed with exit code $LASTEXITCODE" }
+          } finally {
+            $unreg = Start-Process regsvr32.exe -ArgumentList "/u", "/s", "`"$dll`"" -Wait -PassThru
+            if ($unreg.ExitCode -ne 0) { throw "regsvr32 /u /s failed with exit code $($unreg.ExitCode)" }
+          }
           if (Test-Path $clsidKey) { throw "CLSID key remained after regsvr32 /u" }
           if (Test-Path $mdKey) { throw ".md shellex key remained after regsvr32 /u" }
 

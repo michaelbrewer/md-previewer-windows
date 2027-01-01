@@ -48,9 +48,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetParent, GetWindowLongPtrW,
     IsWindow, PostMessageW, RegisterClassW, SetParent, SetWindowLongPtrW, SetWindowPos,
-    ShowWindowAsync, UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, HWND_MESSAGE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, WM_APP, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE,
-    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
+    SetWindowTextW, ShowWindowAsync, UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, HWND_MESSAGE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, WM_APP, WM_NCCREATE, WM_NCDESTROY,
+    WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY,
+    WS_VISIBLE,
 };
 use windows_core::{w, PCWSTR, PWSTR};
 
@@ -546,6 +547,7 @@ impl WebViewHost {
 
     fn set_error_message(host_rc: &Rc<RefCell<Self>>, msg: String) {
         debug_log(&msg);
+        let wide = to_wide(&msg);
         let hwnd = {
             let mut host = host_rc.borrow_mut();
             host.error_message = Some(msg);
@@ -553,6 +555,7 @@ impl WebViewHost {
         };
         if let Some(hwnd) = hwnd {
             unsafe {
+                let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
                 let _ = InvalidateRect(Some(hwnd), None, true);
             }
         }
@@ -686,6 +689,9 @@ impl WebViewHost {
                 return;
             }
         };
+        unsafe {
+            let _ = SetWindowTextW(host_hwnd, w!(""));
+        }
 
         if has_webview {
             Self::navigate_current_document(host_rc, generation);
@@ -814,6 +820,9 @@ impl WebViewHost {
                                     host.error_message = None;
                                     host.active_generation.load(Ordering::Acquire)
                                 };
+                                unsafe {
+                                    let _ = SetWindowTextW(host_hwnd, w!(""));
+                                }
                                 Self::apply_bounds(&host_for_ctrl);
                                 Self::navigate_current_document(&host_for_ctrl, gen);
                             }

@@ -29,18 +29,22 @@ mod win {
     use windows::Win32::Foundation::{FreeLibrary, HWND, LPARAM, LRESULT, RECT, S_OK, WPARAM};
     use windows::Win32::Graphics::Gdi::UpdateWindow;
     use windows::Win32::System::Com::{
-        CoInitializeEx, CoUninitialize, IClassFactory, IStream, COINIT_APARTMENTTHREADED,
-        STGM_READ, STREAM_SEEK_SET,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IClassFactory, IStream,
+        CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, STGM_READ, STREAM_SEEK_SET,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::UI::Shell::PropertiesSystem::IInitializeWithFile;
-    use windows::Win32::UI::Shell::{IPreviewHandler, SHCreateMemStream};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        PeekMessageW, RegisterClassW, ShowWindow, TranslateMessage, MSG, PM_REMOVE,
-        SW_SHOWNOACTIVATE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    use windows::Win32::UI::Shell::{
+        AssocQueryStringW, IInitializeWithItem, IPreviewHandler, IShellItem, SHCreateItemFromParsingName,
+        SHCreateMemStream, ASSOCF_NONE, ASSOCSTR_SHELLEXTENSION,
     };
-    use windows_core::{s, w, Interface, GUID, HRESULT, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
+        GetClassNameW, GetClientRect, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        IsWindowVisible, PeekMessageW, RegisterClassW, ShowWindow, TranslateMessage, MSG,
+        PM_REMOVE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+    use windows_core::{s, w, Interface, BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
     const CLSID_MD_PREVIEW_HANDLER: GUID =
         GUID::from_u128(0xe8b7a4f1_6c3d_4a92_9f5e_2b8c1d4e7a30);
@@ -50,6 +54,21 @@ mod win {
     type DllCanUnloadNowFn = unsafe extern "system" fn() -> HRESULT;
     type MdPreviewerTestGetStateFn =
         unsafe extern "system" fn(*mut *mut c_void, *mut u64) -> HRESULT;
+
+    enum Mode {
+        InProcess { out_dir: PathBuf, dll_path: PathBuf },
+        Surrogate,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ChildWindowInfo {
+        hwnd: usize,
+        class_name: String,
+        pid: u32,
+        visible: bool,
+        rect: RECT,
+        text: String,
+    }
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -122,6 +141,145 @@ mod win {
         lparam: LPARAM,
     ) -> LRESULT {
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let list = &mut *(lparam.0 as *mut Vec<ChildWindowInfo>);
+
+        let mut class_buf = [0u16; 256];
+        let class_len = GetClassNameW(hwnd, &mut class_buf).max(0) as usize;
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let visible = IsWindowVisible(hwnd).as_bool();
+
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+
+        let mut text_buf = [0u16; 512];
+        let text_len = GetWindowTextW(hwnd, &mut text_buf).max(0) as usize;
+        let text = String::from_utf16_lossy(&text_buf[..text_len]);
+
+        list.push(ChildWindowInfo {
+            hwnd: hwnd.0 as usize,
+            class_name,
+            pid,
+            visible,
+            rect,
+            text,
+        });
+        BOOL(1)
+    }
+
+    fn collect_child_windows(parent: HWND) -> Vec<ChildWindowInfo> {
+        let mut children = Vec::new();
+        unsafe {
+            let _ = EnumChildWindows(
+                Some(parent),
+                Some(enum_child_proc),
+                LPARAM(&mut children as *mut Vec<ChildWindowInfo> as isize),
+            );
+        }
+        children
+    }
+
+    fn format_children(children: &[ChildWindowInfo]) -> String {
+        if children.is_empty() {
+            return "  (no child windows)".to_string();
+        }
+        children
+            .iter()
+            .map(|c| {
+                let text_suffix = if c.text.is_empty() {
+                    String::new()
+                } else {
+                    format!(" text={:?}", c.text)
+                };
+                format!(
+                    "  hwnd=0x{:x} class={:?} pid={} visible={} rect=({},{},{},{}){}",
+                    c.hwnd,
+                    c.class_name,
+                    c.pid,
+                    c.visible,
+                    c.rect.left,
+                    c.rect.top,
+                    c.rect.right,
+                    c.rect.bottom,
+                    text_suffix
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn create_visible_host_window() -> Result<HWND, String> {
+        let hinst = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+        let class_name = w!("MDPreviewerSmokeHost");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(smoke_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: class_name,
+            ..WNDCLASSW::default()
+        };
+        unsafe { RegisterClassW(&wc) };
+
+        let host_hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                class_name,
+                w!("MD Previewer Smoke Host"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                40,
+                40,
+                1040,
+                860,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+        }
+        .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+        unsafe {
+            let _ = ShowWindow(host_hwnd, SW_SHOWNOACTIVATE);
+            let _ = UpdateWindow(host_hwnd);
+        }
+        Ok(host_hwnd)
+    }
+
+    fn query_md_preview_assoc() -> String {
+        let mut cch = 0u32;
+        let hr = unsafe {
+            AssocQueryStringW(
+                ASSOCF_NONE,
+                ASSOCSTR_SHELLEXTENSION,
+                w!(".md"),
+                w!("{8895b1c6-b41f-4c1c-a562-0d564250836f}"),
+                None,
+                &mut cch,
+            )
+        };
+        if cch == 0 {
+            return format!("<AssocQueryStringW probe hr={hr:?}>");
+        }
+        let mut buf = vec![0u16; cch as usize];
+        let hr = unsafe {
+            AssocQueryStringW(
+                ASSOCF_NONE,
+                ASSOCSTR_SHELLEXTENSION,
+                w!(".md"),
+                w!("{8895b1c6-b41f-4c1c-a562-0d564250836f}"),
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut cch,
+            )
+        };
+        if hr.is_err() {
+            return format!("<AssocQueryStringW read hr={hr:?}>");
+        }
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..nul])
     }
 
     fn read_all_stream(stream: &IStream) -> Result<Vec<u8>, String> {
@@ -271,13 +429,15 @@ regsvr32 md_previewer_handler.dll
         }
     }
 
-    fn parse_args() -> Result<(PathBuf, PathBuf), String> {
+    fn parse_args() -> Result<Mode, String> {
         let mut out_dir = PathBuf::from("dist/screenshots");
         let mut dll_path: Option<PathBuf> = None;
+        let mut surrogate = false;
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--surrogate" => surrogate = true,
                 "--out-dir" => {
                     out_dir = PathBuf::from(
                         args.next()
@@ -294,6 +454,13 @@ regsvr32 md_previewer_handler.dll
             }
         }
 
+        if surrogate {
+            if dll_path.is_some() {
+                return Err("--surrogate and --dll are mutually exclusive".to_string());
+            }
+            return Ok(Mode::Surrogate);
+        }
+
         let dll = match dll_path {
             Some(p) => p,
             None => std::env::current_exe()
@@ -303,79 +470,246 @@ regsvr32 md_previewer_handler.dll
                 .join("md_previewer_handler.dll"),
         };
 
-        Ok((out_dir, dll))
+        Ok(Mode::InProcess {
+            out_dir,
+            dll_path: dll,
+        })
     }
 
     pub fn run() -> Result<(), String> {
-        let (out_dir, dll_path) = parse_args()?;
-        if !dll_path.is_file() {
-            return Err(format!("missing handler DLL at {}", dll_path.display()));
-        }
-        // Canonicalize paths before the handler resets process CWD to %TEMP% for WebView2.
-        let dll_path = fs::canonicalize(&dll_path)
-            .map_err(|e| format!("canonicalize dll {}: {e}", dll_path.display()))?;
-        let assets_dir = dll_path
-            .parent()
-            .ok_or_else(|| "DLL has no parent dir".to_string())?
-            .join("assets");
-        for asset in ["mermaid.min.js", "highlight.min.js"] {
-            let p = assets_dir.join(asset);
-            if !p.is_file() {
-                return Err(format!("missing required asset at {}", p.display()));
-            }
-        }
-        fs::create_dir_all(&out_dir)
-            .map_err(|e| format!("create out_dir {}: {e}", out_dir.display()))?;
-        let out_dir = fs::canonicalize(&out_dir)
-            .map_err(|e| format!("canonicalize out_dir {}: {e}", out_dir.display()))?;
-
+        let mode = parse_args()?;
         let fixture = TempFixture::create()?;
 
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
             .ok()
             .map_err(|e| format!("CoInitializeEx failed: {e}"))?;
 
-        let outcome = run_com_smoke(&dll_path, &fixture.sample_md(), &out_dir);
+        let outcome = match mode {
+            Mode::Surrogate => run_surrogate_smoke(&fixture.sample_md()),
+            Mode::InProcess { out_dir, dll_path } => {
+                if !dll_path.is_file() {
+                    Err(format!("missing handler DLL at {}", dll_path.display()))
+                } else {
+                    // Canonicalize paths before the handler resets process CWD for WebView2.
+                    let dll_path = fs::canonicalize(&dll_path)
+                        .map_err(|e| format!("canonicalize dll {}: {e}", dll_path.display()))?;
+                    let assets_dir = dll_path
+                        .parent()
+                        .ok_or_else(|| "DLL has no parent dir".to_string())?
+                        .join("assets");
+                    for asset in ["mermaid.min.js", "highlight.min.js"] {
+                        let p = assets_dir.join(asset);
+                        if !p.is_file() {
+                            return Err(format!("missing required asset at {}", p.display()));
+                        }
+                    }
+                    fs::create_dir_all(&out_dir)
+                        .map_err(|e| format!("create out_dir {}: {e}", out_dir.display()))?;
+                    let out_dir = fs::canonicalize(&out_dir)
+                        .map_err(|e| format!("canonicalize out_dir {}: {e}", out_dir.display()))?;
+                    run_com_smoke(&dll_path, &fixture.sample_md(), &out_dir)
+                }
+            }
+        };
+
         unsafe { CoUninitialize() };
         outcome
     }
 
-    fn run_com_smoke(dll_path: &Path, sample_md: &Path, out_dir: &Path) -> Result<(), String> {
-        // 1. Create a real visible top-level host window (CapturePreview requires a visible HWND).
-        let hinst = unsafe { GetModuleHandleW(None) }
-            .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
-        let class_name = w!("MDPreviewerSmokeHost");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(smoke_wnd_proc),
-            hInstance: hinst.into(),
-            lpszClassName: class_name,
-            ..WNDCLASSW::default()
+    fn surrogate_diagnostics(host_hwnd: HWND) -> String {
+        let children = collect_child_windows(host_hwnd);
+        let tasklist = std::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq prevhost.exe"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_else(|e| format!("<tasklist error: {e}>"));
+
+        let udf = std::env::var_os("USERPROFILE")
+            .map(|p| PathBuf::from(p).join("AppData").join("LocalLow").join("MDPreviewer").join("WebView2"));
+        let udf_listing = match udf {
+            Some(ref dir) if dir.exists() => {
+                let entries: Vec<String> = fs::read_dir(dir)
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok())
+                            .map(|e| e.file_name().to_string_lossy().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                format!("{} -> {:?}", dir.display(), entries)
+            }
+            Some(ref dir) => format!("{} (does not exist)", dir.display()),
+            None => "<USERPROFILE unset>".to_string(),
         };
-        unsafe { RegisterClassW(&wc) };
 
-        let host_hwnd = unsafe {
-            CreateWindowExW(
-                Default::default(),
-                class_name,
-                w!("MD Previewer Smoke Host"),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                40,
-                40,
-                1040,
-                860,
-                None,
-                None,
-                Some(hinst.into()),
-                None,
-            )
-        }
-        .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+        format!(
+            "Child windows under host_hwnd:\n{}\nprevhost.exe processes:\n{}\nWebView2 UDF:\n  {}",
+            format_children(&children),
+            tasklist,
+            udf_listing
+        )
+    }
+
+    /// Exercises the registered production DLL out-of-process inside real `prevhost.exe`
+    /// (`CLSCTX_LOCAL_SERVER`), matching File Explorer's exact COM activation flow.
+    fn run_surrogate_smoke(sample_md: &Path) -> Result<(), String> {
+        println!("Surrogate smoke starting (caller pid={})", std::process::id());
+        let assoc_clsid = query_md_preview_assoc();
+        println!("AssocQueryStringW(.md, IPreviewHandler) => {assoc_clsid}");
+
+        let host_hwnd = create_visible_host_window()?;
+        let result = (|| -> Result<(), String> {
+            let t0 = Instant::now();
+            let preview: IPreviewHandler = unsafe {
+                CoCreateInstance(&CLSID_MD_PREVIEW_HANDLER, None, CLSCTX_LOCAL_SERVER)
+            }
+            .map_err(|e| {
+                format!(
+                    "CoCreateInstance(CLSCTX_LOCAL_SERVER) failed after {}ms: {e}\n{}",
+                    t0.elapsed().as_millis(),
+                    surrogate_diagnostics(host_hwnd)
+                )
+            })?;
+            println!(
+                "CoCreateInstance(CLSCTX_LOCAL_SERVER) succeeded in {}ms",
+                t0.elapsed().as_millis()
+            );
+
+            let sample_w = to_wide(&sample_md.to_string_lossy());
+            let item: IShellItem =
+                unsafe { SHCreateItemFromParsingName(PCWSTR(sample_w.as_ptr()), None) }
+                    .map_err(|e| format!("SHCreateItemFromParsingName failed: {e}"))?;
+
+            let init_item: IInitializeWithItem = preview
+                .cast()
+                .map_err(|e| format!("QueryInterface(IInitializeWithItem) failed: {e}"))?;
+
+            let t_init = Instant::now();
+            unsafe { init_item.Initialize(&item, STGM_READ.0) }
+                .map_err(|e| format!("IInitializeWithItem::Initialize failed: {e}"))?;
+            println!(
+                "IInitializeWithItem::Initialize succeeded in {}ms",
+                t_init.elapsed().as_millis()
+            );
+
+            let mut rc = RECT::default();
+            unsafe { GetClientRect(host_hwnd, &mut rc) }
+                .map_err(|e| format!("GetClientRect failed: {e}"))?;
+            let smaller_rc = RECT {
+                left: rc.left,
+                top: rc.top,
+                right: (rc.right - 40).max(200),
+                bottom: (rc.bottom - 40).max(200),
+            };
+
+            let t_setwin = Instant::now();
+            unsafe { preview.SetWindow(host_hwnd, &rc) }
+                .map_err(|e| format!("SetWindow failed: {e}"))?;
+            println!("SetWindow succeeded in {}ms", t_setwin.elapsed().as_millis());
+
+            let t_preview = Instant::now();
+            unsafe { preview.DoPreview() }.map_err(|e| format!("DoPreview failed: {e}"))?;
+            let preview_ms = t_preview.elapsed().as_millis();
+            println!("DoPreview returned S_OK in {preview_ms}ms");
+            if preview_ms > 2000 {
+                return Err(format!("DoPreview blocked for {preview_ms}ms (> 2000ms)"));
+            }
+
+            let ebwebview_dir = std::env::var_os("USERPROFILE").map(|p| {
+                PathBuf::from(p)
+                    .join("AppData")
+                    .join("LocalLow")
+                    .join("MDPreviewer")
+                    .join("WebView2")
+                    .join("EBWebView")
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut last_snapshot = String::new();
+            let mut passed = false;
+
+            while Instant::now() < deadline {
+                pump_for(Duration::from_millis(250));
+                let children = collect_child_windows(host_hwnd);
+                let snapshot = format_children(&children);
+                if snapshot != last_snapshot {
+                    println!("Child HWND tree updated:\n{snapshot}");
+                    last_snapshot = snapshot;
+                }
+
+                // Surface any WebView2 initialization error written to MDPreviewerWebView2Host text.
+                if let Some(err_win) = children
+                    .iter()
+                    .find(|c| c.class_name == "MDPreviewerWebView2Host" && !c.text.is_empty())
+                {
+                    return Err(format!(
+                        "MDPreviewerWebView2Host reported error: {:?}\n{}",
+                        err_win.text,
+                        surrogate_diagnostics(host_hwnd)
+                    ));
+                }
+
+                let has_host = children
+                    .iter()
+                    .any(|c| c.class_name == "MDPreviewerWebView2Host" && c.visible);
+                let has_chrome = children.iter().any(|c| {
+                    (c.class_name == "Chrome_WidgetWin_0" || c.class_name == "Chrome_WidgetWin_1")
+                        && c.visible
+                });
+                let has_udf = ebwebview_dir
+                    .as_ref()
+                    .map(|p| p.exists())
+                    .unwrap_or(false);
+
+                if has_host && has_chrome && has_udf {
+                    println!(
+                        "Surrogate WebView2 live! host + Chromium child visible and {} exists",
+                        ebwebview_dir.as_ref().unwrap().display()
+                    );
+                    passed = true;
+                    break;
+                }
+            }
+
+            if !passed {
+                return Err(format!(
+                    "Surrogate WebView2 did not become ready within 20s.\n{}",
+                    surrogate_diagnostics(host_hwnd)
+                ));
+            }
+
+            // Exercise live SetRect + Unload timing on real prevhost.exe.
+            unsafe { preview.SetRect(&smaller_rc) }
+                .map_err(|e| format!("surrogate SetRect(smaller) failed: {e}"))?;
+            pump_for(Duration::from_millis(150));
+            unsafe { preview.SetRect(&rc) }
+                .map_err(|e| format!("surrogate SetRect(full) failed: {e}"))?;
+            pump_for(Duration::from_millis(150));
+
+            let t_unload = Instant::now();
+            unsafe { preview.Unload() }.map_err(|e| format!("surrogate Unload failed: {e}"))?;
+            let unload_ms = t_unload.elapsed().as_millis();
+            println!("Surrogate Unload returned S_OK in {unload_ms}ms");
+            if unload_ms > 2000 {
+                return Err(format!("surrogate Unload blocked for {unload_ms}ms (> 2000ms)"));
+            }
+
+            drop(init_item);
+            drop(preview);
+            pump_for(Duration::from_millis(250));
+            Ok(())
+        })();
+
         unsafe {
-            let _ = ShowWindow(host_hwnd, SW_SHOWNOACTIVATE);
-            let _ = UpdateWindow(host_hwnd);
+            let _ = DestroyWindow(host_hwnd);
+            pump_for(Duration::from_millis(100));
         }
+        result
+    }
 
-        // 2. Load the compiled COM DLL dynamically and resolve exports.
+    fn run_com_smoke(dll_path: &Path, sample_md: &Path, out_dir: &Path) -> Result<(), String> {
+        let host_hwnd = create_visible_host_window()?;
+
+        // Load the compiled COM DLL dynamically and resolve exports.
         let dll_w = to_wide(&dll_path.to_string_lossy());
         let hmod = unsafe { LoadLibraryW(PCWSTR(dll_w.as_ptr())) }
             .map_err(|e| format!("LoadLibraryW({}) failed: {e}", dll_path.display()))?;
@@ -400,7 +734,7 @@ regsvr32 md_previewer_handler.dll
         };
 
         let result = (|| -> Result<(), String> {
-            // 3. Instantiate handler via DllGetClassObject -> IClassFactory::CreateInstance.
+            // Instantiate handler via DllGetClassObject -> IClassFactory::CreateInstance.
             let mut factory_raw: *mut c_void = std::ptr::null_mut();
             let hr = unsafe {
                 get_class_obj(
@@ -433,7 +767,7 @@ regsvr32 md_previewer_handler.dll
                 bottom: (rc.bottom - 40).max(200),
             };
 
-            // 4. Exercise SetWindow + SetRect resize stress before and after DoPreview.
+            // Exercise SetWindow + SetRect resize stress before and after DoPreview.
             unsafe { preview.SetWindow(host_hwnd, &rc) }
                 .map_err(|e| format!("SetWindow failed: {e}"))?;
             unsafe { preview.SetRect(&smaller_rc) }
@@ -442,7 +776,7 @@ regsvr32 md_previewer_handler.dll
                 .map_err(|e| format!("SetRect(full) failed: {e}"))?;
             unsafe { preview.DoPreview() }.map_err(|e| format!("DoPreview failed: {e}"))?;
 
-            // 5. Wait up to 30s for WebView2 + Mermaid `mdReady`.
+            // Wait up to 30s for WebView2 + Mermaid `mdReady`.
             pump_until(Duration::from_secs(30), || {
                 let mut ready_gen = 0u64;
                 let _ = unsafe { get_test_state(std::ptr::null_mut(), &mut ready_gen) };
@@ -468,7 +802,7 @@ regsvr32 md_previewer_handler.dll
                 .map_err(|e| format!("live SetRect(full) failed: {e}"))?;
             pump_for(Duration::from_millis(150));
 
-            // 6. Verify live DOM assertions (waiting briefly for async local SVG image load).
+            // Verify live DOM assertions (waiting briefly for async local SVG image load).
             let probe_js = r#"(() => {
                 const imgs = Array.from(document.querySelectorAll('img'));
                 return {
@@ -513,7 +847,7 @@ regsvr32 md_previewer_handler.dll
                 pump_for(Duration::from_millis(200));
             }
 
-            // 7. Capture Dark and Light PNG screenshots via ICoreWebView2_13 Profile + CapturePreview.
+            // Capture Dark and Light PNG screenshots via ICoreWebView2_13 Profile + CapturePreview.
             let webview13: ICoreWebView2_13 = webview
                 .cast()
                 .map_err(|e| format!("QueryInterface(ICoreWebView2_13) failed: {e}"))?;
@@ -530,7 +864,7 @@ regsvr32 md_previewer_handler.dll
             pump_for(Duration::from_millis(600));
             capture_png(&webview, &out_dir.join("preview-light.png"))?;
 
-            // 8. Exercise handler reuse on the same COM instance (Unload -> re-Initialize -> SetWindow -> DoPreview).
+            // Exercise handler reuse on the same COM instance (Unload -> re-Initialize -> SetWindow -> DoPreview).
             drop(profile);
             drop(webview13);
             drop(webview);
@@ -560,7 +894,7 @@ regsvr32 md_previewer_handler.dll
             })?;
             println!("Reuse Unload -> DoPreview succeeded (gen {first_gen} -> {reuse_gen})");
 
-            // 9. Clean COM teardown and assert DllCanUnloadNow() == S_OK.
+            // Clean COM teardown and assert DllCanUnloadNow() == S_OK.
             unsafe { preview.Unload() }.map_err(|e| format!("final Unload failed: {e}"))?;
             drop(init_file);
             drop(preview);
