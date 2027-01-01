@@ -66,8 +66,8 @@ jobs:
               throw "Missing required COM export: $sym"
             }
           }
-          if ($exports -match "\bMdPreviewerTestGetState\b") {
-            throw "Production release DLL must not export test-hooks symbol MdPreviewerTestGetState"
+          if ($exports -match "MdPreviewerTest") {
+            throw "Production release DLL must not export test-hooks symbols"
           }
 
       - name: Verify per-user regsvr32 and real prevhost.exe surrogate preview

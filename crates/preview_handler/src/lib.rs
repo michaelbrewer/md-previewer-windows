@@ -203,18 +203,35 @@ mod com_server {
         }
     }
 
-    /// Test-only export used by `preview_smoke` to inspect live WebView2 DOM state and capture
-    /// Light/Dark screenshots via `CapturePreview`. Not compiled into production release DLLs.
-    ///
-    /// # Safety
-    /// Must be called on the STA UI thread with valid optional out-pointers.
+    /// Test-only exports used by `preview_smoke` to inspect live WebView2 DOM state and capture
+    /// Light/Dark screenshots on the dedicated WebView2 STA thread. Not compiled into production DLLs.
     #[cfg(feature = "test-hooks")]
     #[no_mangle]
-    pub unsafe extern "system" fn MdPreviewerTestGetState(
-        out_webview: *mut *mut c_void,
-        out_ready_gen: *mut u64,
+    pub extern "system" fn MdPreviewerTestGetReadyGen() -> u64 {
+        std::panic::catch_unwind(webview::test_get_ready_gen).unwrap_or(0)
+    }
+
+    /// # Safety
+    /// Called by `preview_smoke` with valid UTF-16 `js` and `out_result` pointers.
+    #[cfg(feature = "test-hooks")]
+    #[no_mangle]
+    pub unsafe extern "system" fn MdPreviewerTestEvalScript(
+        js: PCWSTR,
+        out_result: *mut windows_core::PWSTR,
     ) -> HRESULT {
-        std::panic::catch_unwind(|| webview::test_get_state(out_webview, out_ready_gen))
+        std::panic::catch_unwind(|| webview::test_eval_script(js, out_result)).unwrap_or(E_FAIL)
+    }
+
+    /// # Safety
+    /// Called by `preview_smoke` with valid UTF-16 `path_w` and optional `out_err` pointer.
+    #[cfg(feature = "test-hooks")]
+    #[no_mangle]
+    pub unsafe extern "system" fn MdPreviewerTestCapturePng(
+        dark: BOOL,
+        path_w: PCWSTR,
+        out_err: *mut windows_core::PWSTR,
+    ) -> HRESULT {
+        std::panic::catch_unwind(|| webview::test_capture_png(dark.as_bool(), path_w, out_err))
             .unwrap_or(E_FAIL)
     }
 }
@@ -225,7 +242,9 @@ pub use com_server::{
 };
 
 #[cfg(all(windows, feature = "test-hooks"))]
-pub use com_server::MdPreviewerTestGetState;
+pub use com_server::{
+    MdPreviewerTestCapturePng, MdPreviewerTestEvalScript, MdPreviewerTestGetReadyGen,
+};
 
 #[cfg(windows)]
 pub(crate) use com_server::{

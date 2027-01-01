@@ -14,30 +14,24 @@ fn main() {
 
 #[cfg(windows)]
 mod win {
-    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2, ICoreWebView2_13, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
-        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
-    };
-    use webview2_com::{CapturePreviewCompletedHandler, ExecuteScriptCompletedHandler};
+    use webview2_com::take_pwstr;
     use windows::Win32::Foundation::{FreeLibrary, HWND, LPARAM, LRESULT, RECT, S_OK, WPARAM};
     use windows::Win32::Graphics::Gdi::UpdateWindow;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, IClassFactory, IStream,
-        CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, STGM_READ, STREAM_SEEK_SET,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IClassFactory, CLSCTX_LOCAL_SERVER,
+        COINIT_APARTMENTTHREADED, STGM_READ,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Ole::IOleWindow;
     use windows::Win32::UI::Shell::PropertiesSystem::IInitializeWithFile;
     use windows::Win32::UI::Shell::{
         AssocQueryStringW, IInitializeWithItem, IPreviewHandler, IShellItem,
-        SHCreateItemFromParsingName, SHCreateMemStream, ASSOCF_NONE, ASSOCSTR_SHELLEXTENSION,
+        SHCreateItemFromParsingName, ASSOCF_NONE, ASSOCSTR_SHELLEXTENSION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
@@ -54,8 +48,10 @@ mod win {
     type DllGetClassObjectFn =
         unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
     type DllCanUnloadNowFn = unsafe extern "system" fn() -> HRESULT;
-    type MdPreviewerTestGetStateFn =
-        unsafe extern "system" fn(*mut *mut c_void, *mut u64) -> HRESULT;
+    type MdPreviewerTestGetReadyGenFn = unsafe extern "system" fn() -> u64;
+    type MdPreviewerTestEvalScriptFn = unsafe extern "system" fn(PCWSTR, *mut PWSTR) -> HRESULT;
+    type MdPreviewerTestCapturePngFn =
+        unsafe extern "system" fn(BOOL, PCWSTR, *mut PWSTR) -> HRESULT;
 
     enum Mode {
         InProcess { out_dir: PathBuf, dll_path: PathBuf },
@@ -110,30 +106,6 @@ mod win {
         } else {
             Err(format!("timed out after {}s", timeout.as_secs()))
         }
-    }
-
-    fn eval_script(webview: &ICoreWebView2, js: &str, timeout: Duration) -> Result<String, String> {
-        let result: Rc<RefCell<Option<Result<String, String>>>> = Rc::new(RefCell::new(None));
-        let result_cb = Rc::clone(&result);
-        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
-            let val = match hr {
-                Ok(()) => Ok(json),
-                Err(e) => Err(format!("ExecuteScript failed: {e}")),
-            };
-            *result_cb.borrow_mut() = Some(val);
-            Ok(())
-        }));
-
-        let js_w = to_wide(js);
-        unsafe { webview.ExecuteScript(PCWSTR(js_w.as_ptr()), &handler) }
-            .map_err(|e| format!("ExecuteScript call failed: {e}"))?;
-
-        pump_until(timeout, || result.borrow().is_some())?;
-        let out = result
-            .borrow_mut()
-            .take()
-            .unwrap_or_else(|| Err("missing ExecuteScript result".to_string()));
-        out
     }
 
     unsafe extern "system" fn smoke_wnd_proc(
@@ -282,70 +254,6 @@ mod win {
         }
         let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..nul])
-    }
-
-    fn read_all_stream(stream: &IStream) -> Result<Vec<u8>, String> {
-        unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }
-            .map_err(|e| format!("IStream::Seek failed: {e}"))?;
-        let mut out = Vec::new();
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            let mut bytes_read = 0u32;
-            let hr = unsafe {
-                stream.Read(
-                    chunk.as_mut_ptr() as *mut c_void,
-                    chunk.len() as u32,
-                    Some(&mut bytes_read),
-                )
-            };
-            if hr.is_err() {
-                return Err(format!("IStream::Read failed: {hr:?}"));
-            }
-            if bytes_read == 0 {
-                break;
-            }
-            out.extend_from_slice(&chunk[..bytes_read as usize]);
-        }
-        Ok(out)
-    }
-
-    fn capture_png(webview: &ICoreWebView2, out_path: &Path) -> Result<(), String> {
-        let stream = unsafe { SHCreateMemStream(None) }
-            .ok_or_else(|| "SHCreateMemStream failed".to_string())?;
-        let done: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
-        let done_cb = Rc::clone(&done);
-        let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
-            let val = hr.map_err(|e| format!("CapturePreview completed with error: {e}"));
-            *done_cb.borrow_mut() = Some(val);
-            Ok(())
-        }));
-
-        unsafe {
-            webview.CapturePreview(
-                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
-                &stream,
-                &handler,
-            )
-        }
-        .map_err(|e| format!("CapturePreview call failed: {e}"))?;
-
-        pump_until(Duration::from_secs(15), || done.borrow().is_some())?;
-        done.borrow_mut()
-            .take()
-            .unwrap_or_else(|| Err("missing CapturePreview callback".to_string()))?;
-
-        let bytes = read_all_stream(&stream)?;
-        if bytes.len() < 1024 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err(format!(
-                "invalid PNG captured for {} ({} bytes)",
-                out_path.display(),
-                bytes.len()
-            ));
-        }
-        fs::write(out_path, &bytes)
-            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
-        println!("Captured {} ({} bytes)", out_path.display(), bytes.len());
-        Ok(())
     }
 
     struct TempFixture(PathBuf);
@@ -773,12 +681,25 @@ regsvr32 md_previewer_handler.dll
                 .ok_or_else(|| "missing DllCanUnloadNow export".to_string())?;
             std::mem::transmute(proc)
         };
-        let get_test_state: MdPreviewerTestGetStateFn = unsafe {
-            let proc = GetProcAddress(hmod, s!("MdPreviewerTestGetState"))
-                .ok_or_else(|| {
-                    "missing MdPreviewerTestGetState export (build DLL with --features test-hooks)"
-                        .to_string()
-                })?;
+        let get_ready_gen: MdPreviewerTestGetReadyGenFn = unsafe {
+            let proc = GetProcAddress(hmod, s!("MdPreviewerTestGetReadyGen")).ok_or_else(|| {
+                "missing MdPreviewerTestGetReadyGen export (build DLL with --features test-hooks)"
+                    .to_string()
+            })?;
+            std::mem::transmute(proc)
+        };
+        let eval_script_fn: MdPreviewerTestEvalScriptFn = unsafe {
+            let proc = GetProcAddress(hmod, s!("MdPreviewerTestEvalScript")).ok_or_else(|| {
+                "missing MdPreviewerTestEvalScript export (build DLL with --features test-hooks)"
+                    .to_string()
+            })?;
+            std::mem::transmute(proc)
+        };
+        let capture_png_fn: MdPreviewerTestCapturePngFn = unsafe {
+            let proc = GetProcAddress(hmod, s!("MdPreviewerTestCapturePng")).ok_or_else(|| {
+                "missing MdPreviewerTestCapturePng export (build DLL with --features test-hooks)"
+                    .to_string()
+            })?;
             std::mem::transmute(proc)
         };
 
@@ -826,22 +747,17 @@ regsvr32 md_previewer_handler.dll
             unsafe { preview.DoPreview() }.map_err(|e| format!("DoPreview failed: {e}"))?;
 
             // Wait up to 30s for WebView2 + Mermaid `mdReady`.
+            let mut first_gen = 0u64;
             pump_until(Duration::from_secs(30), || {
-                let mut ready_gen = 0u64;
-                let _ = unsafe { get_test_state(std::ptr::null_mut(), &mut ready_gen) };
-                ready_gen >= 1
+                let g = unsafe { get_ready_gen() };
+                if g >= 1 {
+                    first_gen = g;
+                    true
+                } else {
+                    false
+                }
             })
             .map_err(|e| format!("waiting for WebView2 + mdReady: {e}"))?;
-
-            let mut wv_raw: *mut c_void = std::ptr::null_mut();
-            let mut first_gen = 0u64;
-            unsafe { get_test_state(&mut wv_raw, &mut first_gen) }
-                .ok()
-                .map_err(|e| format!("MdPreviewerTestGetState failed: {e}"))?;
-            if wv_raw.is_null() {
-                return Err("ICoreWebView2 handle was null after mdReady".to_string());
-            }
-            let webview = unsafe { ICoreWebView2::from_raw(wv_raw) };
 
             // Exercise live SetRect resize (WM_SIZE + controller.SetBounds + RefCell re-entrancy).
             unsafe { preview.SetRect(&smaller_rc) }
@@ -866,10 +782,16 @@ regsvr32 md_previewer_handler.dll
                     hasLocalLink: document.querySelector('a[href^="https://mdlink.invalid/doc/"]') !== null
                 };
             })()"#;
+            let probe_w = to_wide(probe_js);
 
             let dom_deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                let last_probe = eval_script(&webview, probe_js, Duration::from_secs(5))?;
+                let mut out_pwstr = PWSTR::null();
+                let hr = unsafe { eval_script_fn(PCWSTR(probe_w.as_ptr()), &mut out_pwstr) };
+                let last_probe = take_pwstr(out_pwstr);
+                if hr.is_err() {
+                    return Err(format!("MdPreviewerTestEvalScript failed ({hr:?}): {last_probe}"));
+                }
                 let parsed: serde_json::Value = serde_json::from_str(&last_probe)
                     .map_err(|e| format!("invalid probe JSON `{last_probe}`: {e}"))?;
                 let all_ok = [
@@ -896,27 +818,25 @@ regsvr32 md_previewer_handler.dll
                 pump_for(Duration::from_millis(200));
             }
 
-            // Capture Dark and Light PNG screenshots via ICoreWebView2_13 Profile + CapturePreview.
-            let webview13: ICoreWebView2_13 = webview
-                .cast()
-                .map_err(|e| format!("QueryInterface(ICoreWebView2_13) failed: {e}"))?;
-            let profile = unsafe { webview13.Profile() }
-                .map_err(|e| format!("ICoreWebView2_13::Profile failed: {e}"))?;
-
-            unsafe { profile.SetPreferredColorScheme(COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK) }
-                .map_err(|e| format!("SetPreferredColorScheme(DARK) failed: {e}"))?;
-            pump_for(Duration::from_millis(600));
-            capture_png(&webview, &out_dir.join("preview-dark.png"))?;
-
-            unsafe { profile.SetPreferredColorScheme(COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT) }
-                .map_err(|e| format!("SetPreferredColorScheme(LIGHT) failed: {e}"))?;
-            pump_for(Duration::from_millis(600));
-            capture_png(&webview, &out_dir.join("preview-light.png"))?;
+            // Capture Dark and Light PNG screenshots via the dedicated WebView2 STA thread.
+            for (dark, filename) in [(true, "preview-dark.png"), (false, "preview-light.png")] {
+                let out_path = out_dir.join(filename);
+                let path_w = to_wide(&out_path.to_string_lossy());
+                let mut err_pwstr = PWSTR::null();
+                let hr = unsafe {
+                    capture_png_fn(BOOL::from(dark), PCWSTR(path_w.as_ptr()), &mut err_pwstr)
+                };
+                let err_msg = take_pwstr(err_pwstr);
+                if hr.is_err() {
+                    return Err(format!(
+                        "MdPreviewerTestCapturePng({filename}) failed ({hr:?}): {err_msg}"
+                    ));
+                }
+                let sz = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                println!("Captured {} ({sz} bytes)", out_path.display());
+            }
 
             // Exercise handler reuse on the same COM instance (Unload -> re-Initialize -> SetWindow -> DoPreview).
-            drop(profile);
-            drop(webview13);
-            drop(webview);
             unsafe { preview.Unload() }
                 .map_err(|e| format!("Unload (before reuse) failed: {e}"))?;
             pump_for(Duration::from_millis(150));
@@ -929,8 +849,7 @@ regsvr32 md_previewer_handler.dll
 
             let mut reuse_gen = 0u64;
             pump_until(Duration::from_secs(30), || {
-                let mut gen = 0u64;
-                let _ = unsafe { get_test_state(std::ptr::null_mut(), &mut gen) };
+                let gen = unsafe { get_ready_gen() };
                 if gen > first_gen {
                     reuse_gen = gen;
                     true

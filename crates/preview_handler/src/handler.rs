@@ -1,7 +1,6 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::rc::Rc;
 
 use markdown_core::{
     decode_markdown_bytes, read_markdown_from_path, render, RenderOptions, MAX_FILE_BYTES,
@@ -56,7 +55,7 @@ struct HandlerState {
 pub struct MarkdownPreviewHandler {
     _guard: ObjectGuard,
     state: RefCell<HandlerState>,
-    webview: Rc<RefCell<WebViewHost>>,
+    webview: WebViewHost,
 }
 
 impl MarkdownPreviewHandler {
@@ -109,7 +108,7 @@ impl MarkdownPreviewHandler {
 
 impl Drop for MarkdownPreviewHandler {
     fn drop(&mut self) {
-        WebViewHost::shutdown(&self.webview);
+        self.webview.shutdown();
     }
 }
 
@@ -173,7 +172,7 @@ impl IPreviewHandler_Impl for MarkdownPreviewHandler_Impl {
             st.parent_hwnd = Some(hwnd);
             st.rect = rect;
         }
-        WebViewHost::set_window_bounds(&self.webview, hwnd, rect);
+        self.webview.set_window_bounds(hwnd, rect);
         Ok(())
     }
 
@@ -183,7 +182,7 @@ impl IPreviewHandler_Impl for MarkdownPreviewHandler_Impl {
         }
         let rect = unsafe { *prc };
         self.state.borrow_mut().rect = rect;
-        WebViewHost::set_rect(&self.webview, rect);
+        self.webview.set_rect(rect);
         Ok(())
     }
 
@@ -227,17 +226,18 @@ impl IPreviewHandler_Impl for MarkdownPreviewHandler_Impl {
             (parent, st.rect, rendered, current_file)
         };
 
-        WebViewHost::show_document(&self.webview, parent, rect, rendered, current_file, true)
+        self.webview
+            .show_document(parent, rect, rendered, current_file, true)
     }
 
     fn Unload(&self) -> windows_core::Result<()> {
-        WebViewHost::unload(&self.webview);
+        self.webview.unload();
         self.state.borrow_mut().source = None;
         Ok(())
     }
 
     fn SetFocus(&self) -> windows_core::Result<()> {
-        WebViewHost::focus(&self.webview);
+        self.webview.focus();
         Ok(())
     }
 
@@ -264,7 +264,7 @@ impl IPreviewHandler_Impl for MarkdownPreviewHandler_Impl {
 
 impl IOleWindow_Impl for MarkdownPreviewHandler_Impl {
     fn GetWindow(&self) -> windows_core::Result<HWND> {
-        if let Some(hwnd) = self.webview.borrow().host_hwnd() {
+        if let Some(hwnd) = self.webview.host_hwnd() {
             return Ok(hwnd);
         }
         self.state
