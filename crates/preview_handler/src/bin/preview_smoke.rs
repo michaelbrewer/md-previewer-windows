@@ -33,16 +33,18 @@ mod win {
         CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, STGM_READ, STREAM_SEEK_SET,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::Ole::IOleWindow;
     use windows::Win32::UI::Shell::PropertiesSystem::IInitializeWithFile;
     use windows::Win32::UI::Shell::{
-        AssocQueryStringW, IInitializeWithItem, IPreviewHandler, IShellItem, SHCreateItemFromParsingName,
-        SHCreateMemStream, ASSOCF_NONE, ASSOCSTR_SHELLEXTENSION,
+        AssocQueryStringW, IInitializeWithItem, IPreviewHandler, IShellItem,
+        SHCreateItemFromParsingName, SHCreateMemStream, ASSOCF_NONE, ASSOCSTR_SHELLEXTENSION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
-        GetClassNameW, GetClientRect, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-        IsWindowVisible, PeekMessageW, RegisterClassW, ShowWindow, TranslateMessage, MSG,
-        PM_REMOVE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        FindWindowExW, GetClassNameW, GetClientRect, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindowVisible, PeekMessageW, RegisterClassW, ShowWindow,
+        TranslateMessage, HWND_MESSAGE, MSG, PM_REMOVE, SW_SHOWNOACTIVATE, WNDCLASSW,
+        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
     use windows_core::{s, w, Interface, BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
@@ -516,13 +518,59 @@ regsvr32 md_previewer_handler.dll
         outcome
     }
 
-    fn surrogate_diagnostics(host_hwnd: HWND) -> String {
+    fn inspect_dispatchers() -> String {
+        let mut lines = Vec::new();
+        let mut after: Option<HWND> = None;
+        loop {
+            let Ok(hwnd) = (unsafe {
+                FindWindowExW(Some(HWND_MESSAGE), after, w!("MDPreviewerDispatcher"), None)
+            }) else {
+                break;
+            };
+            if hwnd.0.is_null() {
+                break;
+            }
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            let mut buf = [0u16; 512];
+            let len = unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize;
+            let text = String::from_utf16_lossy(&buf[..len]);
+            lines.push(format!("  hwnd=0x{:x} pid={} text={:?}", hwnd.0 as usize, pid, text));
+            after = Some(hwnd);
+        }
+        if lines.is_empty() {
+            "  (none found)".to_string()
+        } else {
+            lines.join("\n")
+        }
+    }
+
+    fn surrogate_diagnostics(host_hwnd: HWND, preview: Option<&IPreviewHandler>) -> String {
         let children = collect_child_windows(host_hwnd);
+        let ole_hwnd = preview
+            .and_then(|p| p.cast::<IOleWindow>().ok())
+            .map(|ow| unsafe { ow.GetWindow() })
+            .map(|r| match r {
+                Ok(h) => format!("0x{:x} (matches host={})", h.0 as usize, h == host_hwnd),
+                Err(e) => format!("Err({e})"),
+            })
+            .unwrap_or_else(|| "<n/a>".to_string());
         let tasklist = std::process::Command::new("tasklist")
             .args(["/FI", "IMAGENAME eq prevhost.exe"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_else(|e| format!("<tasklist error: {e}>"));
+        let integrity = std::process::Command::new("whoami")
+            .args(["/groups"])
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| l.contains("Mandatory"))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .unwrap_or_default();
 
         let udf = std::env::var_os("USERPROFILE")
             .map(|p| PathBuf::from(p).join("AppData").join("LocalLow").join("MDPreviewer").join("WebView2"));
@@ -542,7 +590,8 @@ regsvr32 md_previewer_handler.dll
         };
 
         format!(
-            "Child windows under host_hwnd:\n{}\nprevhost.exe processes:\n{}\nWebView2 UDF:\n  {}",
+            "Caller integrity: {integrity}\nIOleWindow::GetWindow(): {ole_hwnd}\nMDPreviewerDispatcher windows:\n{}\nChild windows under host_hwnd:\n{}\nprevhost.exe processes:\n{}\nWebView2 UDF:\n  {}",
+            inspect_dispatchers(),
             format_children(&children),
             tasklist,
             udf_listing
@@ -566,7 +615,7 @@ regsvr32 md_previewer_handler.dll
                 format!(
                     "CoCreateInstance(CLSCTX_LOCAL_SERVER) failed after {}ms: {e}\n{}",
                     t0.elapsed().as_millis(),
-                    surrogate_diagnostics(host_hwnd)
+                    surrogate_diagnostics(host_hwnd, None)
                 )
             })?;
             println!(
@@ -644,7 +693,7 @@ regsvr32 md_previewer_handler.dll
                     return Err(format!(
                         "MDPreviewerWebView2Host reported error: {:?}\n{}",
                         err_win.text,
-                        surrogate_diagnostics(host_hwnd)
+                        surrogate_diagnostics(host_hwnd, Some(&preview))
                     ));
                 }
 
@@ -673,7 +722,7 @@ regsvr32 md_previewer_handler.dll
             if !passed {
                 return Err(format!(
                     "Surrogate WebView2 did not become ready within 20s.\n{}",
-                    surrogate_diagnostics(host_hwnd)
+                    surrogate_diagnostics(host_hwnd, Some(&preview))
                 ));
             }
 

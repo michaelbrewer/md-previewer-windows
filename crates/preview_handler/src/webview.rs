@@ -545,8 +545,19 @@ impl WebViewHost {
         }
     }
 
+    fn set_dispatcher_status(host_rc: &Rc<RefCell<Self>>, status: &str) {
+        let disp = host_rc.borrow().dispatcher_hwnd;
+        if let Some(disp) = disp {
+            let wide = to_wide(status);
+            unsafe {
+                let _ = SetWindowTextW(disp, PCWSTR(wide.as_ptr()));
+            }
+        }
+    }
+
     fn set_error_message(host_rc: &Rc<RefCell<Self>>, msg: String) {
         debug_log(&msg);
+        Self::set_dispatcher_status(host_rc, &msg);
         let wide = to_wide(&msg);
         let hwnd = {
             let mut host = host_rc.borrow_mut();
@@ -655,6 +666,7 @@ impl WebViewHost {
             });
         }
 
+        Self::set_dispatcher_status(host_rc, "posted_start_preview");
         unsafe {
             let _ = PostMessageW(Some(disp), WM_APP_START_PREVIEW, WPARAM(0), LPARAM(0));
         }
@@ -662,6 +674,7 @@ impl WebViewHost {
     }
 
     fn start_preview_async(host_rc: &Rc<RefCell<Self>>) {
+        Self::set_dispatcher_status(host_rc, "entered_start_preview");
         Self::drain_pending_teardown(host_rc);
 
         let (parent, rect, generation, has_doc, has_webview, initializing) = {
@@ -676,19 +689,24 @@ impl WebViewHost {
             )
         };
         if !has_doc {
+            Self::set_dispatcher_status(host_rc, "no_doc");
             return;
         }
         let Some(parent) = parent else {
+            Self::set_dispatcher_status(host_rc, "no_parent");
             return;
         };
 
         let host_hwnd = match Self::ensure_host_window(host_rc, parent, rect) {
             Ok(hwnd) => hwnd,
             Err(err) => {
-                debug_log(&format!("ensure_host_window failed: {err}"));
+                let msg = format!("ensure_host_window failed: {err}");
+                debug_log(&msg);
+                Self::set_dispatcher_status(host_rc, &msg);
                 return;
             }
         };
+        Self::set_dispatcher_status(host_rc, "host_hwnd_created");
         unsafe {
             let _ = SetWindowTextW(host_hwnd, w!(""));
         }
@@ -696,6 +714,7 @@ impl WebViewHost {
         if has_webview {
             Self::navigate_current_document(host_rc, generation);
         } else if !initializing {
+            Self::set_dispatcher_status(host_rc, "calling_init_webview2");
             Self::init_webview2(host_rc, host_hwnd);
         }
     }
@@ -823,6 +842,7 @@ impl WebViewHost {
                                 unsafe {
                                     let _ = SetWindowTextW(host_hwnd, w!(""));
                                 }
+                                Self::set_dispatcher_status(&host_for_ctrl, "webview2_ready");
                                 Self::apply_bounds(&host_for_ctrl);
                                 Self::navigate_current_document(&host_for_ctrl, gen);
                             }
